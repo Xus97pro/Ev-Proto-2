@@ -33,7 +33,6 @@ android {
 
 dependencies {
     implementation("androidx.car.app:app:1.4.0")
-    implementation("androidx.car.app:app-auto:1.4.0")
     implementation("androidx.car.app:app-projected:1.4.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
