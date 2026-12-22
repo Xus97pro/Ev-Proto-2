@@ -43,7 +43,7 @@ class MainActivity : Activity() {
     private lateinit var stopText: TextView
     private lateinit var openStopRouteButton: Button
 
-    private var plannedStop: PlannedChargingStop? = null
+    private var plannedStops: List<PlannedChargingStop> = emptyList()
     private var currentLocation: Location? = null
     private var destinationLocation: GeoPoint? = null
     private var remainingDistanceKm: Double? = null
@@ -129,14 +129,13 @@ class MainActivity : Activity() {
         content.addView(rangeText)
         content.addView(statusText)
 
-        stopText = textView("Noch kein Ladestopp geplant", 18f)
+        stopText = textView("Noch keine Ladestopps geplant", 18f)
         content.addView(stopText)
-        val planStopButton = button("Ladestopp entlang Route planen") {
-            planChargingStop()
-        }
-        content.addView(planStopButton)
-        openStopRouteButton = button("Route mit Ladestopp öffnen") {
-            openRouteWithChargingStop()
+        content.addView(button("Ladestopps entlang Route planen") {
+            planChargingStops()
+        })
+        openStopRouteButton = button("Route mit Ladestopps öffnen") {
+            openRouteWithChargingStops()
         }
         openStopRouteButton.isEnabled = false
         content.addView(openStopRouteButton)
@@ -196,9 +195,9 @@ class MainActivity : Activity() {
                 statusText.text = "Ziel konnte nicht gefunden werden"
             } else {
                 destinationLocation = point
-                plannedStop = null
+                plannedStops = emptyList()
                 openStopRouteButton.isEnabled = false
-                stopText.text = "Noch kein Ladestopp geplant"
+                stopText.text = "Noch keine Ladestopps geplant"
                 updateDistanceAndRange()
                 statusText.text = if (remainingDistanceKm == null) {
                     "Ziel gesetzt. GPS wird für die Distanz gesucht …"
@@ -215,15 +214,18 @@ class MainActivity : Activity() {
             destinationInput.error = "Bitte ein Ziel eingeben"
             return
         }
-        val uri = Uri.parse("google.navigation:q=${Uri.encode(query)}&mode=d")
-        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            setPackage("com.google.android.apps.maps")
+        val origin = currentLocation
+        val destination = destinationLocation
+        val uri = if (origin != null && destination != null) {
+            Uri.parse("google.maps:dir").buildUpon()
+                .appendQueryParameter("origin", "${origin.latitude},${origin.longitude}")
+                .appendQueryParameter("destination", "${destination.latitude},${destination.longitude}")
+                .appendQueryParameter("mode", "driving")
+                .build()
+        } else {
+            Uri.parse("google.navigation:q=${Uri.encode(query)}&mode=d")
         }
-        try {
-            startActivity(intent)
-        } catch (e: ActivityNotFoundException) {
-            statusText.text = "Google Maps ist nicht installiert"
-        }
+        startMapsIntent(uri)
     }
 
     private fun geocode(query: String): GeoPoint? {
@@ -289,41 +291,47 @@ class MainActivity : Activity() {
             return
         }
         statusText.text = if (rangeCalculator.needsChargingStop(socPercent, distance, correctionFactor)) {
-            "Ladestopp empfohlen: Die Reichweite reicht nicht bis zum Ziel. Ladestopp kann geplant werden."
+            "Ladestopp empfohlen: Die Reichweite reicht nicht bis zum Ziel. Ladestopps können geplant werden."
         } else {
             "Die Reichweite reicht für das Ziel."
         }
     }
 
-    private fun planChargingStop() {
+    private fun planChargingStops() {
         val location = currentLocation
         val destination = destinationLocation
         if (location == null || destination == null) {
             statusText.text = "GPS und Ziel für die Ladestoppplanung nötig"
             return
         }
-        statusText.text = "Ladestationen werden gesucht …"
+        statusText.text = "Ladestationen und Route werden berechnet …"
         uiScope.launch {
             try {
-                val stop = chargingPlanner.findStopAlongRoute(
+                val plan = chargingPlanner.findChargingPlan(
                     GeoPoint(location.latitude, location.longitude),
-                    destination
+                    destination,
+                    socPercent,
+                    correctionFactor
                 )
-                if (stop == null) {
-                    plannedStop = null
+                if (plan == null) {
+                    plannedStops = emptyList()
                     openStopRouteButton.isEnabled = false
-                    stopText.text = "Keine passende Ladesäule entlang der Route gefunden"
-                    statusText.text = "Ladestopp konnte nicht geplant werden"
+                    stopText.text = "Keine ausreichende Ladestoppplanung gefunden"
+                    statusText.text = "Stressfreie Planung nicht möglich"
+                } else if (plan.stops.isEmpty()) {
+                    plannedStops = emptyList()
+                    openStopRouteButton.isEnabled = false
+                    stopText.text = "Kein Ladestopp erforderlich"
+                    statusText.text = "Stressfrei ohne Ladestopp erreichbar (${plan.routeDistanceKm.toInt()} km geschätzt)"
                 } else {
-                    plannedStop = stop
+                    plannedStops = plan.stops
                     openStopRouteButton.isEnabled = true
-                    stopText.text = String.format(
-                        Locale.GERMAN,
-                        "Geplanter Ladestopp: %s\n%.1f km Umweg",
-                        stop.name,
-                        stop.detourFromRouteKm
-                    )
-                    statusText.text = "Ladestopp geplant. Route mit Ladestopp kann geöffnet werden."
+                    val stopLines = plan.stops.mapIndexed { index, stop ->
+                        "${index + 1}. ${stop.name} – ${stop.routePositionKm.toInt()} km, ${stop.detourFromRouteKm.toInt()} km Umweg"
+                    }.joinToString("\n")
+                    stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"
+                    val stopWord = if (plan.stops.size == 1) "Ladestopp" else "Ladestopps"
+                    statusText.text = "Stressfrei mit ${plan.stops.size} $stopWord geplant"
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -334,28 +342,55 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openRouteWithChargingStop() {
-        val stop = plannedStop
+    private fun openRouteWithChargingStops() {
+        if (plannedStops.isEmpty()) {
+            statusText.text = "Bitte zuerst Ladestopps planen"
+            return
+        }
         val origin = currentLocation
         val destination = destinationLocation
-        if (stop == null || origin == null || destination == null) {
-            statusText.text = "Bitte zuerst Ladestopp planen"
+        if (origin == null || destination == null) {
+            statusText.text = "GPS und Ziel für die Route nötig"
             return
+        }
+        val waypoints = plannedStops.joinToString("|") {
+            "${it.location.latitude},${it.location.longitude}"
         }
         val uri = Uri.parse("google.maps:dir").buildUpon()
             .appendQueryParameter("origin", "${origin.latitude},${origin.longitude}")
             .appendQueryParameter("destination", "${destination.latitude},${destination.longitude}")
-            .appendQueryParameter("waypoints", "${stop.location.latitude},${stop.location.longitude}")
+            .appendQueryParameter("waypoints", waypoints)
             .appendQueryParameter("mode", "driving")
             .build()
-        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            setPackage("com.google.android.apps.maps")
+        val opened = startMapsIntent(uri)
+        if (!opened) {
+            val firstStop = plannedStops.first()
+            val fallback = Uri.parse(
+                "google.navigation:q=${firstStop.location.latitude},${firstStop.location.longitude}&mode=d"
+            )
+            startMapsIntent(fallback)
         }
-        try {
-            startActivity(intent)
-        } catch (e: ActivityNotFoundException) {
-            statusText.text = "Google Maps ist nicht installiert"
+    }
+
+    private fun startMapsIntent(uri: Uri): Boolean {
+        val intents = listOf(
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.google.android.apps.maps")
+            },
+            Intent(Intent.ACTION_VIEW, uri)
+        )
+        for (intent in intents) {
+            try {
+                startActivity(intent)
+                return true
+            } catch (e: ActivityNotFoundException) {
+                continue
+            } catch (e: SecurityException) {
+                continue
+            }
         }
+        statusText.text = "Google Maps konnte nicht geöffnet werden"
+        return false
     }
 
     private fun hasLocationPermission(): Boolean {
