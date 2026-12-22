@@ -19,7 +19,13 @@ data class PlannedChargingStop(
     val detourFromRouteKm: Double,
     val legDistanceKm: Double = 0.0,
     val rangeAtLegStartKm: Double = 0.0,
-    val rangeAfterLegKm: Double = 0.0
+    val rangeAfterLegKm: Double = 0.0,
+    val capacity: Int? = null,
+    val isCCS: Boolean = false,
+    val dcPowerKW: Double? = null,
+    val acPowerKW: Double? = null,
+    val isPublic: Boolean = true,
+    val hasChaDeMo: Boolean = false
 )
 
 data class ChargingPlan(
@@ -112,8 +118,15 @@ class ChargingPlanner {
         } else {
             stations
         }
-        val best = fallbackStations.minByOrNull { distanceKm(it.location, center) }
-            ?: throw ChargingPlanningException("Keine Ladesäulen in Routennähe gefunden.")
+        val fastCandidates = fallbackStations.filter { isFastDC(it) }
+        val pool = if (fastCandidates.isNotEmpty()) {
+            fastCandidates
+        } else {
+            fallbackStations.filter { isPublicAC(it) }
+        }
+        val best = pool.minByOrNull {
+            distanceKm(it.location, center) - capacityBonus(it)
+        } ?: throw ChargingPlanningException("Keine geeigneten Ladesäulen in Routennähe gefunden.")
         return ChargingPlan(
             stops = listOf(
                 best.copy(
@@ -146,7 +159,7 @@ class ChargingPlanner {
         } else {
             stations
         }
-        return fallbackStations
+        val candidates = fallbackStations
             .map { station ->
                 val projection = projectOnRoute(station.location, start, destination)
                 station.copy(
@@ -161,9 +174,15 @@ class ChargingPlanner {
                 it.routePositionKm - legStartKm <= maxLegKm &&
                 it.routePositionKm <= routeDistanceKm
             }
-            .minByOrNull {
-                abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0
-            }
+        val fastCandidates = candidates.filter { isFastDC(it) }
+        val pool = if (fastCandidates.isNotEmpty()) {
+            fastCandidates
+        } else {
+            candidates.filter { isPublicAC(it) }
+        }
+        return pool.minByOrNull {
+            abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0 - capacityBonus(it)
+        }
     }
 
     private suspend fun searchChargingStationsAround(
@@ -183,6 +202,7 @@ class ChargingPlanner {
         val parameters = listOf(
             "q" to query,
             "format" to "jsonv2",
+            "extratags" to "1",
             "viewbox" to viewbox,
             "bounded" to "1",
             "limit" to "20"
@@ -206,17 +226,51 @@ class ChargingPlanner {
                 val name = element.optString("name").ifEmpty {
                     element.optString("display_name").substringBefore(',').ifEmpty { "Ladesäule" }
                 }
+                val extras = element.optJSONObject("extratags")
+                val capacity = extras?.optString("capacity")?.toIntOrNull()
+                val isCCS = extras?.let {
+                    it.has("socket:type2_combo") && it.optString("socket:type2_combo") != "0"
+                } == true
+                val dcPowerKW = parsePower(extras?.optString("socket:type2_combo:output"))
+                val acPowerKW = parsePower(extras?.optString("socket:type2:output"))
+                val access = extras?.optString("access")
+                val isPublic = access == null || access !in listOf("customers", "private", "no")
+                val hasChaDeMo = extras?.has("socket:chademo") == true
                 PlannedChargingStop(
                     id = "$latitude,$longitude",
                     name = name,
                     location = GeoPoint(latitude, longitude),
                     routePositionKm = 0.0,
-                    detourFromRouteKm = 0.0
+                    detourFromRouteKm = 0.0,
+                    capacity = capacity,
+                    isCCS = isCCS,
+                    dcPowerKW = dcPowerKW,
+                    acPowerKW = acPowerKW,
+                    isPublic = isPublic,
+                    hasChaDeMo = hasChaDeMo
                 )
             }
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun parsePower(value: String?): Double? {
+        if (value.isNullOrBlank()) return null
+        val match = Regex("([0-9]+(?:[.,][0-9]+)?)").find(value) ?: return null
+        return match.groupValues[1].replace(',', '.').toDoubleOrNull()
+    }
+
+    private fun isFastDC(station: PlannedChargingStop): Boolean {
+        return station.isCCS && station.dcPowerKW?.let { it >= MIN_FAST_DC_KW } == true
+    }
+
+    private fun isPublicAC(station: PlannedChargingStop): Boolean {
+        return !station.isCCS && station.isPublic && !station.hasChaDeMo
+    }
+
+    private fun capacityBonus(station: PlannedChargingStop): Double {
+        return (station.capacity ?: 0).coerceAtMost(10) * 2.0
     }
 
     private fun pointAtDistance(
@@ -258,6 +312,7 @@ class ChargingPlanner {
         const val MIN_LEG_KM = 20.0
         const val MIN_STOP_DISTANCE_KM = 5.0
         const val MAX_DETOUR_KM = 15.0
+        const val MIN_FAST_DC_KW = 40.0
         const val MAX_STOPS = 6
         const val SEARCH_RADIUS_KM = 30.0
         const val LARGE_SEARCH_RADIUS_KM = 60.0

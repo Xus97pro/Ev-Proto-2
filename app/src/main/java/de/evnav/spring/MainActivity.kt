@@ -325,7 +325,13 @@ class MainActivity : Activity() {
                     plannedStops = plan.stops
                     openStopRouteButton.isEnabled = true
                     val stopLines = plan.stops.mapIndexed { index, stop ->
-                        "${index + 1}. ${stop.name}\n" +
+                        val techText = if (stop.isCCS) {
+                            stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung unbekannt"
+                        } else {
+                            "AC/public"
+                        }
+                        val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
+                        "${index + 1}. ${stop.name} ($techText$capacityText)\n" +
                             "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km"
                     }.joinToString("\n")
                     stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"
