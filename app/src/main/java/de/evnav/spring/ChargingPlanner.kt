@@ -408,19 +408,21 @@ class ChargingPlanner {
     }
 
     private fun capacityBonus(station: PlannedChargingStop): Double {
-        return (station.capacity ?: 0).coerceAtMost(10) * 2.0
+        return (station.capacity ?: 0).coerceAtMost(5) * 2.0
     }
 
     private fun priceBonus(station: PlannedChargingStop): Double {
-        return if (station.pricePriority) 10.0 else 0.0
+        return if (station.pricePriority) 25.0 else 0.0
     }
 
     private fun paymentBonus(station: PlannedChargingStop): Double {
-        val cardPayment = station.paymentEC || station.paymentCreditCard
+        val cardCount = (if (station.paymentEC) 1 else 0) + (if (station.paymentCreditCard) 1 else 0)
         return when {
-            cardPayment && station.paymentContactless -> 5.0
-            cardPayment -> 3.0
-            station.paymentContactless -> 1.0
+            cardCount == 2 && station.paymentContactless -> 25.0
+            cardCount == 2 -> 20.0
+            cardCount == 1 && station.paymentContactless -> 20.0
+            cardCount == 1 -> 15.0
+            station.paymentContactless -> 5.0
             else -> 0.0
         }
     }
