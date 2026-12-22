@@ -331,7 +331,8 @@ class MainActivity : Activity() {
                             "AC/public"
                         }
                         val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
-                        "${index + 1}. ${stop.name} ($techText$capacityText)\n" +
+                        val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
+                        "${index + 1}. ${stop.name} ($techText$capacityText$priceText)\n" +
                             "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km"
                     }.joinToString("\n")
                     stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"

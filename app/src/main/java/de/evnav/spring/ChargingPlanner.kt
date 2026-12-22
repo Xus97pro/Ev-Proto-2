@@ -11,6 +11,8 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 
+private val BUDGET_OPERATOR_REGEX = Regex("\\b(lidl|jet)\\b", RegexOption.IGNORE_CASE)
+
 data class PlannedChargingStop(
     val id: String,
     val name: String,
@@ -25,7 +27,8 @@ data class PlannedChargingStop(
     val dcPowerKW: Double? = null,
     val acPowerKW: Double? = null,
     val isPublic: Boolean = true,
-    val hasChaDeMo: Boolean = false
+    val hasChaDeMo: Boolean = false,
+    val pricePriority: Boolean = false
 )
 
 data class ChargingPlan(
@@ -125,7 +128,7 @@ class ChargingPlanner {
             fallbackStations.filter { isPublicAC(it) }
         }
         val best = pool.minByOrNull {
-            distanceKm(it.location, center) - capacityBonus(it)
+            distanceKm(it.location, center) - capacityBonus(it) - priceBonus(it)
         } ?: throw ChargingPlanningException("Keine geeigneten Ladesäulen in Routennähe gefunden.")
         return ChargingPlan(
             stops = listOf(
@@ -181,7 +184,7 @@ class ChargingPlanner {
             candidates.filter { isPublicAC(it) }
         }
         return pool.minByOrNull {
-            abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0 - capacityBonus(it)
+            abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0 - capacityBonus(it) - priceBonus(it)
         }
     }
 
@@ -223,8 +226,9 @@ class ChargingPlanner {
                 if (element.optString("type") != "charging_station") return@mapNotNull null
                 val latitude = element.optString("lat").toDoubleOrNull() ?: return@mapNotNull null
                 val longitude = element.optString("lon").toDoubleOrNull() ?: return@mapNotNull null
+                val displayName = element.optString("display_name")
                 val name = element.optString("name").ifEmpty {
-                    element.optString("display_name").substringBefore(',').ifEmpty { "Ladesäule" }
+                    displayName.substringBefore(',').ifEmpty { "Ladesäule" }
                 }
                 val extras = element.optJSONObject("extratags")
                 val capacity = extras?.optString("capacity")?.toIntOrNull()
@@ -236,6 +240,11 @@ class ChargingPlanner {
                 val access = extras?.optString("access")
                 val isPublic = access == null || access !in listOf("customers", "private", "no")
                 val hasChaDeMo = extras?.has("socket:chademo") == true
+                val operator = extras?.optString("operator").orEmpty()
+                val brand = extras?.optString("brand").orEmpty()
+                val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
+                    listOf(operator, brand, name, displayName).joinToString(" ")
+                )
                 PlannedChargingStop(
                     id = "$latitude,$longitude",
                     name = name,
@@ -247,7 +256,8 @@ class ChargingPlanner {
                     dcPowerKW = dcPowerKW,
                     acPowerKW = acPowerKW,
                     isPublic = isPublic,
-                    hasChaDeMo = hasChaDeMo
+                    hasChaDeMo = hasChaDeMo,
+                    pricePriority = pricePriority
                 )
             }
         } finally {
@@ -271,6 +281,10 @@ class ChargingPlanner {
 
     private fun capacityBonus(station: PlannedChargingStop): Double {
         return (station.capacity ?: 0).coerceAtMost(10) * 2.0
+    }
+
+    private fun priceBonus(station: PlannedChargingStop): Double {
+        return if (station.pricePriority) 10.0 else 0.0
     }
 
     private fun pointAtDistance(
