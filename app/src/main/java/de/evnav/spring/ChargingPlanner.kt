@@ -31,7 +31,10 @@ data class PlannedChargingStop(
     val acPowerKW: Double? = null,
     val isPublic: Boolean = true,
     val hasChaDeMo: Boolean = false,
-    val pricePriority: Boolean = false
+    val pricePriority: Boolean = false,
+    val paymentEC: Boolean = false,
+    val paymentCreditCard: Boolean = false,
+    val paymentContactless: Boolean = false
 )
 
 data class ChargingPlan(
@@ -177,7 +180,7 @@ class ChargingPlanner {
             fallbackStations.filter { isPublicAC(it) }
         }
         val best = pool.minByOrNull {
-            distanceKm(it.location, center) - capacityBonus(it) - priceBonus(it)
+            distanceKm(it.location, center) - capacityBonus(it) - priceBonus(it) - paymentBonus(it)
         } ?: throw ChargingPlanningException("Keine geeigneten Ladesäulen in Routennähe gefunden.")
         return ChargingPlan(
             stops = listOf(
@@ -235,7 +238,8 @@ class ChargingPlanner {
             it.detourFromRouteKm * DETOUR_WEIGHT +
                 abs(it.routePositionKm - targetKm) -
                 capacityBonus(it) -
-                priceBonus(it)
+                priceBonus(it) -
+                paymentBonus(it)
         }
     }
 
@@ -296,6 +300,11 @@ class ChargingPlanner {
                 val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
                     listOf(operator, brand, name, displayName).joinToString(" ")
                 )
+                val paymentEC = parseYes(extras?.optString("payment:ec")) ||
+                    parseYes(extras?.optString("payment:girocard"))
+                val paymentCreditCard = parseYes(extras?.optString("payment:credit_card")) ||
+                    parseYes(extras?.optString("payment:credit_cards"))
+                val paymentContactless = parseYes(extras?.optString("payment:contactless"))
                 PlannedChargingStop(
                     id = "$latitude,$longitude",
                     name = name,
@@ -308,7 +317,10 @@ class ChargingPlanner {
                     acPowerKW = acPowerKW,
                     isPublic = isPublic,
                     hasChaDeMo = hasChaDeMo,
-                    pricePriority = pricePriority
+                    pricePriority = pricePriority,
+                    paymentEC = paymentEC,
+                    paymentCreditCard = paymentCreditCard,
+                    paymentContactless = paymentContactless
                 )
             }
         } finally {
@@ -377,6 +389,10 @@ class ChargingPlanner {
         return hypot(dx, dy)
     }
 
+    private fun parseYes(value: String?): Boolean {
+        return value != null && value.lowercase() in listOf("yes", "1", "true")
+    }
+
     private fun parsePower(value: String?): Double? {
         if (value.isNullOrBlank()) return null
         val match = Regex("([0-9]+(?:[.,][0-9]+)?)").find(value) ?: return null
@@ -397,6 +413,16 @@ class ChargingPlanner {
 
     private fun priceBonus(station: PlannedChargingStop): Double {
         return if (station.pricePriority) 10.0 else 0.0
+    }
+
+    private fun paymentBonus(station: PlannedChargingStop): Double {
+        val cardPayment = station.paymentEC || station.paymentCreditCard
+        return when {
+            cardPayment && station.paymentContactless -> 5.0
+            cardPayment -> 3.0
+            station.paymentContactless -> 1.0
+            else -> 0.0
+        }
     }
 
     private companion object {

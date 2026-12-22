@@ -321,7 +321,7 @@ class MainActivity : Activity() {
                     val stop = plan.stops.first()
                     val nextDistanceKm = plan.routeDistanceKm - stop.routePositionKm
                     val requiredSoc = requiredSocForDistance(nextDistanceKm)
-                    stopText.text = "Fallback – alternative Station:\n${stop.name}\n${stop.detourFromRouteKm.toInt()} km vom Routenmittelpunkt\nNächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} %\nKeine reservebasierte Etappenplanung möglich."
+                    stopText.text = "Fallback – alternative Station:\n${stop.name}\n${stop.detourFromRouteKm.toInt()} km vom Routenmittelpunkt\nNächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} %\n${paymentInfo(stop)}\nKeine reservebasierte Etappenplanung möglich."
                     statusText.text = "Stressfreie Planung nicht möglich – alternative Station angezeigt"
                 } else if (plan.stops.isEmpty()) {
                     plannedStops = emptyList()
@@ -339,6 +339,7 @@ class MainActivity : Activity() {
                         }
                         val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
                         val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
+                        val paymentText = paymentInfo(stop)
                         val nextStop = plan.stops.getOrNull(index + 1)
                         val nextDistanceKm = if (nextStop != null) {
                             nextStop.routePositionKm - stop.routePositionKm
@@ -346,7 +347,7 @@ class MainActivity : Activity() {
                             plan.routeDistanceKm - stop.routePositionKm
                         }
                         val requiredSoc = requiredSocForDistance(nextDistanceKm)
-                        "${index + 1}. ${stop.name} ($techText$capacityText$priceText)\n" +
+                        "${index + 1}. ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
                             "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
                             "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)"
                     }.joinToString("\n")
@@ -458,6 +459,14 @@ class MainActivity : Activity() {
         val requiredSoc = vehicleConfig.safetyBufferPercent +
             requiredEnergyKWh / vehicleConfig.batteryCapacityKWh * 100.0
         return requiredSoc.coerceIn(0.0, 100.0)
+    }
+
+    private fun paymentInfo(stop: PlannedChargingStop): String {
+        val parts = mutableListOf<String>()
+        if (stop.paymentEC) parts += "EC"
+        if (stop.paymentCreditCard) parts += "Kreditkarte"
+        if (stop.paymentContactless) parts += "kontaktlos"
+        return if (parts.isEmpty()) "Zahlung: unbekannt" else "Zahlung: ${parts.joinToString(", ")}"
     }
 
     private fun hasLocationPermission(): Boolean {
