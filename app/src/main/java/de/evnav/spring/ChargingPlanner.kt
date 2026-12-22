@@ -1,6 +1,7 @@
 package de.evnav.spring
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.net.HttpURLConnection
@@ -28,6 +29,7 @@ data class ChargingPlan(
 
 class ChargingPlanner {
     private val rangeCalculator = RangeCalculator(VehicleConfig())
+    private var requestCount = 0
 
     suspend fun findChargingPlan(
         start: GeoPoint,
@@ -47,17 +49,6 @@ class ChargingPlanner {
         if (currentRangeKm <= LEG_RESERVE_KM || fullChargeRangeKm <= LEG_RESERVE_KM + MIN_LEG_KM) {
             return@withContext null
         }
-        val candidates = searchChargingStations(start, destination)
-            .map { station ->
-                val projection = projectOnRoute(station.location, start, destination)
-                station.copy(
-                    routePositionKm = projection.first * routeDistanceKm,
-                    detourFromRouteKm = projection.second
-                )
-            }
-            .filter { it.detourFromRouteKm <= MAX_DETOUR_KM && it.routePositionKm in 0.0..routeDistanceKm }
-            .sortedBy { it.routePositionKm }
-        if (candidates.isEmpty()) return@withContext null
         val selected = mutableListOf<PlannedChargingStop>()
         val usedIds = mutableSetOf<String>()
         var legStartKm = 0.0
@@ -66,15 +57,24 @@ class ChargingPlanner {
         while (remainingKm > rangeAtLegStartKm && selected.size < MAX_STOPS) {
             val maxLegKm = rangeAtLegStartKm - LEG_RESERVE_KM
             val targetKm = legStartKm + maxLegKm.coerceAtLeast(MIN_LEG_KM)
-            val candidate = candidates
-                .filter {
-                    it.id !in usedIds &&
-                    it.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM &&
-                    it.routePositionKm - legStartKm <= maxLegKm
-                }
-                .minByOrNull {
-                    abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0
-                } ?: break
+            val candidate = findCandidate(
+                start = start,
+                destination = destination,
+                routeDistanceKm = routeDistanceKm,
+                targetKm = targetKm,
+                legStartKm = legStartKm,
+                maxLegKm = maxLegKm,
+                usedIds = usedIds
+            ) ?: findCandidate(
+                start = start,
+                destination = destination,
+                routeDistanceKm = routeDistanceKm,
+                targetKm = targetKm,
+                legStartKm = legStartKm,
+                maxLegKm = maxLegKm,
+                usedIds = usedIds,
+                searchRadiusKm = LARGE_SEARCH_RADIUS_KM
+            ) ?: break
             val legDistanceKm = candidate.routePositionKm - legStartKm
             selected += candidate.copy(
                 legDistanceKm = legDistanceKm,
@@ -90,19 +90,63 @@ class ChargingPlanner {
         ChargingPlan(selected, routeDistanceKm)
     }
 
-    private fun searchChargingStations(start: GeoPoint, destination: GeoPoint): List<PlannedChargingStop> {
-        val margin = 0.5
-        val minLat = minOf(start.latitude, destination.latitude) - margin
-        val maxLat = maxOf(start.latitude, destination.latitude) + margin
-        val minLon = minOf(start.longitude, destination.longitude) - margin
-        val maxLon = maxOf(start.longitude, destination.longitude) + margin
-        val viewbox = listOf(minLon, maxLat, maxLon, minLat).joinToString(",")
+    private suspend fun findCandidate(
+        start: GeoPoint,
+        destination: GeoPoint,
+        routeDistanceKm: Double,
+        targetKm: Double,
+        legStartKm: Double,
+        maxLegKm: Double,
+        usedIds: Set<String>,
+        searchRadiusKm: Double = SEARCH_RADIUS_KM
+    ): PlannedChargingStop? {
+        val center = pointAtDistance(start, destination, targetKm, routeDistanceKm)
+        val stations = searchChargingStationsAround(center, searchRadiusKm, "charging station")
+        val fallbackStations = if (stations.isEmpty()) {
+            searchChargingStationsAround(center, searchRadiusKm, "Ladesäule")
+        } else {
+            stations
+        }
+        return fallbackStations
+            .map { station ->
+                val projection = projectOnRoute(station.location, start, destination)
+                station.copy(
+                    routePositionKm = projection.first * routeDistanceKm,
+                    detourFromRouteKm = projection.second
+                )
+            }
+            .filter {
+                it.id !in usedIds &&
+                it.detourFromRouteKm <= MAX_DETOUR_KM &&
+                it.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM &&
+                it.routePositionKm - legStartKm <= maxLegKm &&
+                it.routePositionKm <= routeDistanceKm
+            }
+            .minByOrNull {
+                abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0
+            }
+    }
+
+    private suspend fun searchChargingStationsAround(
+        center: GeoPoint,
+        radiusKm: Double,
+        query: String
+    ): List<PlannedChargingStop> {
+        if (requestCount > 0) delay(REQUEST_DELAY_MS)
+        requestCount += 1
+        val margin = (radiusKm / 111.0).coerceIn(0.05, 2.0)
+        val viewbox = listOf(
+            center.longitude - margin,
+            center.latitude + margin,
+            center.longitude + margin,
+            center.latitude - margin
+        ).joinToString(",")
         val parameters = listOf(
-            "q" to "charging station",
+            "q" to query,
             "format" to "jsonv2",
             "viewbox" to viewbox,
             "bounded" to "1",
-            "limit" to "50"
+            "limit" to "20"
         ).joinToString("&") { (key, value) ->
             "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
         }
@@ -136,6 +180,19 @@ class ChargingPlanner {
         }
     }
 
+    private fun pointAtDistance(
+        start: GeoPoint,
+        destination: GeoPoint,
+        distanceKm: Double,
+        routeDistanceKm: Double
+    ): GeoPoint {
+        val fraction = (distanceKm / routeDistanceKm).coerceIn(0.0, 1.0)
+        return GeoPoint(
+            start.latitude + (destination.latitude - start.latitude) * fraction,
+            start.longitude + (destination.longitude - start.longitude) * fraction
+        )
+    }
+
     private fun projectOnRoute(station: GeoPoint, start: GeoPoint, end: GeoPoint): Pair<Double, Double> {
         val latRad = Math.toRadians(start.latitude)
         val dx = (end.longitude - start.longitude) * 111.32 * cos(latRad)
@@ -161,7 +218,10 @@ class ChargingPlanner {
         const val LEG_RESERVE_KM = 10.0
         const val MIN_LEG_KM = 20.0
         const val MIN_STOP_DISTANCE_KM = 5.0
-        const val MAX_DETOUR_KM = 10.0
+        const val MAX_DETOUR_KM = 15.0
         const val MAX_STOPS = 6
+        const val SEARCH_RADIUS_KM = 30.0
+        const val LARGE_SEARCH_RADIUS_KM = 60.0
+        const val REQUEST_DELAY_MS = 1100L
     }
 }
