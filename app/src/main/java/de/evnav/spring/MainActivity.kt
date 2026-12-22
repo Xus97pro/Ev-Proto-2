@@ -310,6 +310,12 @@ class MainActivity : Activity() {
                     openStopRouteButton.isEnabled = false
                     stopText.text = "Keine ausreichende Ladestoppplanung gefunden"
                     statusText.text = "Stressfreie Planung nicht möglich"
+                } else if (plan.isFallback) {
+                    plannedStops = plan.stops
+                    openStopRouteButton.isEnabled = true
+                    val stop = plan.stops.first()
+                    stopText.text = "Fallback – alternative Station:\n${stop.name}\n${stop.detourFromRouteKm.toInt()} km vom Routenmittelpunkt\nKeine reservebasierte Etappenplanung möglich."
+                    statusText.text = "Stressfreie Planung nicht möglich – alternative Station angezeigt"
                 } else if (plan.stops.isEmpty()) {
                     plannedStops = emptyList()
                     openStopRouteButton.isEnabled = false
@@ -326,11 +332,16 @@ class MainActivity : Activity() {
                     val stopWord = if (plan.stops.size == 1) "Ladestopp" else "Ladestopps"
                     statusText.text = "Stressfrei mit ${plan.stops.size} $stopWord geplant"
                 }
+            } catch (e: ChargingPlanningException) {
+                plannedStops = emptyList()
+                openStopRouteButton.isEnabled = false
+                stopText.text = e.message ?: "Planung nicht möglich"
+                statusText.text = "Planung nicht möglich"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                statusText.text = "Ladestationssuche fehlgeschlagen"
-                stopText.text = "Bitte später erneut versuchen"
+                statusText.text = "Ladestationssuche fehlgeschlagen: ${e.message ?: "Unbekannter Fehler"}"
+                stopText.text = "Bitte Netzwerk, GPS und Ziel prüfen"
             }
         }
     }

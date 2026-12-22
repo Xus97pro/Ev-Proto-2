@@ -24,8 +24,11 @@ data class PlannedChargingStop(
 
 data class ChargingPlan(
     val stops: List<PlannedChargingStop>,
-    val routeDistanceKm: Double
+    val routeDistanceKm: Double,
+    val isFallback: Boolean = false
 )
+
+class ChargingPlanningException(message: String) : Exception(message)
 
 class ChargingPlanner {
     private val rangeCalculator = RangeCalculator(VehicleConfig())
@@ -38,7 +41,9 @@ class ChargingPlanner {
         correctionFactor: Double
     ): ChargingPlan? = withContext(Dispatchers.IO) {
         val straightDistanceKm = distanceKm(start, destination)
-        if (straightDistanceKm <= 0.0) return@withContext null
+        if (straightDistanceKm <= 0.0) {
+            throw ChargingPlanningException("Start und Ziel sind identisch oder ungültig.")
+        }
         val routeDistanceKm = straightDistanceKm * ROUTE_FACTOR
         val requiredDistanceKm = routeDistanceKm + ARRIVAL_RESERVE_KM
         val currentRangeKm = rangeCalculator.calculateUsableRangeKm(socPercent, correctionFactor)
@@ -46,8 +51,11 @@ class ChargingPlanner {
         if (currentRangeKm >= requiredDistanceKm) {
             return@withContext ChargingPlan(emptyList(), routeDistanceKm)
         }
-        if (currentRangeKm <= LEG_RESERVE_KM || fullChargeRangeKm <= LEG_RESERVE_KM + MIN_LEG_KM) {
-            return@withContext null
+        if (currentRangeKm <= LEG_RESERVE_KM) {
+            throw ChargingPlanningException("Die aktuelle Reichweite ist zu gering für die erste Etappe.")
+        }
+        if (fullChargeRangeKm <= LEG_RESERVE_KM + MIN_LEG_KM) {
+            throw ChargingPlanningException("Die Reichweite nach dem Laden ist für die Etappenplanung zu gering.")
         }
         val selected = mutableListOf<PlannedChargingStop>()
         val usedIds = mutableSetOf<String>()
@@ -86,8 +94,39 @@ class ChargingPlanner {
             rangeAtLegStartKm = fullChargeRangeKm
             remainingKm = requiredDistanceKm - legStartKm
         }
-        if (remainingKm > rangeAtLegStartKm) return@withContext null
+        if (remainingKm > rangeAtLegStartKm) {
+            return@withContext findFallbackPlan(start, destination, routeDistanceKm)
+        }
         ChargingPlan(selected, routeDistanceKm)
+    }
+
+    private suspend fun findFallbackPlan(
+        start: GeoPoint,
+        destination: GeoPoint,
+        routeDistanceKm: Double
+    ): ChargingPlan {
+        val center = pointAtDistance(start, destination, routeDistanceKm / 2.0, routeDistanceKm)
+        val stations = searchChargingStationsAround(center, LARGE_SEARCH_RADIUS_KM, "charging station")
+        val fallbackStations = if (stations.isEmpty()) {
+            searchChargingStationsAround(center, LARGE_SEARCH_RADIUS_KM, "Ladesäule")
+        } else {
+            stations
+        }
+        val best = fallbackStations.minByOrNull { distanceKm(it.location, center) }
+            ?: throw ChargingPlanningException("Keine Ladesäulen in Routennähe gefunden.")
+        return ChargingPlan(
+            stops = listOf(
+                best.copy(
+                    routePositionKm = routeDistanceKm / 2.0,
+                    detourFromRouteKm = distanceKm(best.location, center),
+                    legDistanceKm = routeDistanceKm / 2.0,
+                    rangeAtLegStartKm = 0.0,
+                    rangeAfterLegKm = 0.0
+                )
+            ),
+            routeDistanceKm = routeDistanceKm,
+            isFallback = true
+        )
     }
 
     private suspend fun findCandidate(
