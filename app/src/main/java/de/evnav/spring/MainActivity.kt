@@ -214,17 +214,9 @@ class MainActivity : Activity() {
             destinationInput.error = "Bitte ein Ziel eingeben"
             return
         }
-        val origin = currentLocation
-        val destination = destinationLocation
-        val uri = if (origin != null && destination != null) {
-            Uri.parse("google.maps:dir").buildUpon()
-                .appendQueryParameter("origin", "${origin.latitude},${origin.longitude}")
-                .appendQueryParameter("destination", "${destination.latitude},${destination.longitude}")
-                .appendQueryParameter("mode", "driving")
-                .build()
-        } else {
-            Uri.parse("google.navigation:q=${Uri.encode(query)}&mode=d")
-        }
+        val origin = currentLocation?.let { "${it.latitude},${it.longitude}" }
+        val destination = destinationLocation?.let { "${it.latitude},${it.longitude}" } ?: query
+        val uri = buildDirectionsUri(origin, destination)
         startMapsIntent(uri)
     }
 
@@ -327,7 +319,8 @@ class MainActivity : Activity() {
                     plannedStops = plan.stops
                     openStopRouteButton.isEnabled = true
                     val stopLines = plan.stops.mapIndexed { index, stop ->
-                        "${index + 1}. ${stop.name} – ${stop.routePositionKm.toInt()} km, ${stop.detourFromRouteKm.toInt()} km Umweg"
+                        "${index + 1}. ${stop.name}\n" +
+                            "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km"
                     }.joinToString("\n")
                     stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"
                     val stopWord = if (plan.stops.size == 1) "Ladestopp" else "Ladestopps"
@@ -347,29 +340,45 @@ class MainActivity : Activity() {
             statusText.text = "Bitte zuerst Ladestopps planen"
             return
         }
-        val origin = currentLocation
         val destination = destinationLocation
-        if (origin == null || destination == null) {
-            statusText.text = "GPS und Ziel für die Route nötig"
+        if (destination == null) {
+            statusText.text = "Ziel für die Route nötig"
             return
         }
-        val waypoints = plannedStops.joinToString("|") {
-            "${it.location.latitude},${it.location.longitude}"
-        }
-        val uri = Uri.parse("google.maps:dir").buildUpon()
-            .appendQueryParameter("origin", "${origin.latitude},${origin.longitude}")
-            .appendQueryParameter("destination", "${destination.latitude},${destination.longitude}")
-            .appendQueryParameter("waypoints", waypoints)
-            .appendQueryParameter("mode", "driving")
-            .build()
+        val origin = currentLocation?.let { "${it.latitude},${it.longitude}" }
+        val waypoints = plannedStops.map { "${it.location.latitude},${it.location.longitude}" }
+        val uri = buildDirectionsUri(
+            origin,
+            "${destination.latitude},${destination.longitude}",
+            waypoints
+        )
         val opened = startMapsIntent(uri)
         if (!opened) {
             val firstStop = plannedStops.first()
             val fallback = Uri.parse(
-                "google.navigation:q=${firstStop.location.latitude},${firstStop.location.longitude}&mode=d"
+                "geo:${firstStop.location.latitude},${firstStop.location.longitude}?q=${firstStop.location.latitude},${firstStop.location.longitude}(${Uri.encode(firstStop.name)})"
             )
             startMapsIntent(fallback)
         }
+    }
+
+    private fun buildDirectionsUri(
+        origin: String?,
+        destination: String,
+        waypoints: List<String> = emptyList()
+    ): Uri {
+        val builder = Uri.parse("https://www.google.com/maps/dir/").buildUpon()
+            .appendQueryParameter("api", "1")
+            .appendQueryParameter("destination", destination)
+            .appendQueryParameter("travelmode", "driving")
+            .appendQueryParameter("dir_action", "navigate")
+        if (origin != null) {
+            builder.appendQueryParameter("origin", origin)
+        }
+        if (waypoints.isNotEmpty()) {
+            builder.appendQueryParameter("waypoints", waypoints.joinToString("|"))
+        }
+        return builder.build()
     }
 
     private fun startMapsIntent(uri: Uri): Boolean {

@@ -15,7 +15,10 @@ data class PlannedChargingStop(
     val name: String,
     val location: GeoPoint,
     val routePositionKm: Double,
-    val detourFromRouteKm: Double
+    val detourFromRouteKm: Double,
+    val legDistanceKm: Double = 0.0,
+    val rangeAtLegStartKm: Double = 0.0,
+    val rangeAfterLegKm: Double = 0.0
 )
 
 data class ChargingPlan(
@@ -61,19 +64,29 @@ class ChargingPlanner {
         var rangeAtLegStartKm = currentRangeKm
         var remainingKm = requiredDistanceKm
         while (remainingKm > rangeAtLegStartKm && selected.size < MAX_STOPS) {
-            val targetKm = legStartKm + (rangeAtLegStartKm - LEG_RESERVE_KM).coerceAtLeast(MIN_LEG_KM)
+            val maxLegKm = rangeAtLegStartKm - LEG_RESERVE_KM
+            val targetKm = legStartKm + maxLegKm.coerceAtLeast(MIN_LEG_KM)
             val candidate = candidates
-                .filter { it.id !in usedIds && it.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM }
+                .filter {
+                    it.id !in usedIds &&
+                    it.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM &&
+                    it.routePositionKm - legStartKm <= maxLegKm
+                }
                 .minByOrNull {
                     abs(it.routePositionKm - targetKm) + it.detourFromRouteKm * 2.0
                 } ?: break
-            selected += candidate
+            val legDistanceKm = candidate.routePositionKm - legStartKm
+            selected += candidate.copy(
+                legDistanceKm = legDistanceKm,
+                rangeAtLegStartKm = rangeAtLegStartKm,
+                rangeAfterLegKm = rangeAtLegStartKm - legDistanceKm
+            )
             usedIds += candidate.id
             legStartKm = candidate.routePositionKm
             rangeAtLegStartKm = fullChargeRangeKm
             remainingKm = requiredDistanceKm - legStartKm
         }
-        if (remainingKm > fullChargeRangeKm) return@withContext null
+        if (remainingKm > rangeAtLegStartKm) return@withContext null
         ChargingPlan(selected, routeDistanceKm)
     }
 
