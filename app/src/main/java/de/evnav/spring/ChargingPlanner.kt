@@ -34,7 +34,8 @@ data class PlannedChargingStop(
     val pricePriority: Boolean = false,
     val paymentEC: Boolean = false,
     val paymentCreditCard: Boolean = false,
-    val paymentContactless: Boolean = false
+    val paymentContactless: Boolean = false,
+    val alternative: PlannedChargingStop? = null
 )
 
 data class ChargingPlan(
@@ -173,12 +174,7 @@ class ChargingPlanner {
         } else {
             stations
         }
-        val fastCandidates = fallbackStations.filter { isFastDC(it) }
-        val pool = if (fastCandidates.isNotEmpty()) {
-            fastCandidates
-        } else {
-            fallbackStations.filter { isPublicAC(it) }
-        }
+        val pool = selectPool(fallbackStations)
         val best = pool.minByOrNull {
             distanceKm(it.location, center) - capacityBonus(it) - priceBonus(it) - paymentBonus(it)
         } ?: throw ChargingPlanningException("Keine geeigneten Ladesäulen in Routennähe gefunden.")
@@ -228,19 +224,11 @@ class ChargingPlanner {
                 it.routePositionKm - legStartKm <= maxLegKm &&
                 it.routePositionKm <= routeDistanceKm
             }
-        val fastCandidates = candidates.filter { isFastDC(it) }
-        val pool = if (fastCandidates.isNotEmpty()) {
-            fastCandidates
-        } else {
-            candidates.filter { isPublicAC(it) }
-        }
-        return pool.minByOrNull {
-            it.detourFromRouteKm * DETOUR_WEIGHT +
-                abs(it.routePositionKm - targetKm) -
-                capacityBonus(it) -
-                priceBonus(it) -
-                paymentBonus(it)
-        }
+        val pool = selectPool(candidates)
+        val sorted = pool.sortedBy { candidateScore(it, targetKm) }
+        val recommended = sorted.firstOrNull() ?: return null
+        val alternative = sorted.getOrNull(1)
+        return recommended.copy(alternative = alternative)
     }
 
     private suspend fun searchChargingStationsAround(
@@ -399,6 +387,22 @@ class ChargingPlanner {
         return match.groupValues[1].replace(',', '.').toDoubleOrNull()
     }
 
+    private fun selectPool(candidates: List<PlannedChargingStop>): List<PlannedChargingStop> {
+        val fast = candidates.filter { isFastDC(it) }
+        if (fast.isNotEmpty()) return fast
+        val unknownDC = candidates.filter { it.isCCS && it.dcPowerKW == null }
+        if (unknownDC.isNotEmpty()) return unknownDC
+        return candidates.filter { isPublicAC(it) }
+    }
+
+    private fun candidateScore(station: PlannedChargingStop, targetKm: Double): Double {
+        return station.detourFromRouteKm * DETOUR_WEIGHT +
+            abs(station.routePositionKm - targetKm) -
+            capacityBonus(station) -
+            priceBonus(station) -
+            paymentBonus(station)
+    }
+
     private fun isFastDC(station: PlannedChargingStop): Boolean {
         return station.isCCS && station.dcPowerKW?.let { it >= MIN_FAST_DC_KW } == true
     }
@@ -408,7 +412,7 @@ class ChargingPlanner {
     }
 
     private fun capacityBonus(station: PlannedChargingStop): Double {
-        return (station.capacity ?: 0).coerceAtMost(5) * 2.0
+        return (station.capacity ?: 0).coerceAtMost(8) * 2.0
     }
 
     private fun priceBonus(station: PlannedChargingStop): Double {

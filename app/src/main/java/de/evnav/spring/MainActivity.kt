@@ -333,7 +333,7 @@ class MainActivity : Activity() {
                     openStopRouteButton.isEnabled = true
                     val stopLines = plan.stops.mapIndexed { index, stop ->
                         val techText = if (stop.isCCS) {
-                            stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung unbekannt"
+                            stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
                         } else {
                             "AC/public"
                         }
@@ -347,9 +347,12 @@ class MainActivity : Activity() {
                             plan.routeDistanceKm - stop.routePositionKm
                         }
                         val requiredSoc = requiredSocForDistance(nextDistanceKm)
+                        val alternativeText = stop.alternative?.let { alternative ->
+                            "\nAlternative: ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
+                        } ?: "\nAlternative: keine gefunden"
                         "${index + 1}. ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
                             "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
-                            "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)"
+                            "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
                     }.joinToString("\n")
                     stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"
                     val stopWord = if (plan.stops.size == 1) "Ladestopp" else "Ladestopps"
