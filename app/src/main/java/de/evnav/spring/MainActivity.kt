@@ -1,27 +1,62 @@
 package de.evnav.spring
 
+import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.util.Locale
 
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val navManager = NavigationManager(chargingApi = PrototypeChargingApi())
+    private val rangeCalculator = RangeCalculator(VehicleConfig())
+    private val locationManager by lazy { getSystemService(LocationManager::class.java) }
 
+    private lateinit var destinationInput: EditText
+    private lateinit var gpsText: TextView
+    private lateinit var distanceText: TextView
     private lateinit var batteryText: TextView
     private lateinit var rangeText: TextView
     private lateinit var correctionText: TextView
     private lateinit var statusText: TextView
-    private lateinit var stopText: TextView
+
+    private var currentLocation: Location? = null
+    private var destinationLocation: GeoPoint? = null
+    private var remainingDistanceKm: Double? = null
+    private var socPercent = 85.0
+    private var correctionFactor = 1.0
+
+    private val locationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            currentLocation = location
+            gpsText.text = String.format(
+                Locale.GERMAN,
+                "GPS: %.5f, %.5f",
+                location.latitude,
+                location.longitude
+            )
+            updateDistanceAndRange()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,82 +70,228 @@ class MainActivity : Activity() {
         content.addView(textView(getString(R.string.launcher_title), 26f))
         content.addView(textView(getString(R.string.launcher_message), 16f))
 
-        batteryText = textView("", 20f)
-        rangeText = textView("", 18f)
-        correctionText = textView("", 18f)
-        statusText = textView("", 18f)
-        stopText = textView("", 18f)
+        destinationInput = EditText(this).apply {
+            hint = "Ziel-Adresse oder Ort"
+            setPadding(0, 16, 0, 16)
+        }
+        content.addView(destinationInput)
+        content.addView(button("Ziel für EV-Planung setzen") {
+            setDestinationFromInput()
+        })
+        content.addView(button("Navigation mit Google Maps starten") {
+            startGoogleMapsNavigation()
+        })
 
+        gpsText = textView("GPS wird gesucht …", 18f)
+        distanceText = textView("Ziel noch nicht gesetzt", 18f)
+        content.addView(gpsText)
+        content.addView(distanceText)
+
+        batteryText = textView("Akku: 85 %", 20f)
+        val batterySeekBar = SeekBar(this).apply {
+            max = 100
+            progress = socPercent.toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    socPercent = progress.toDouble()
+                    updateEvStatus()
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
         content.addView(batteryText)
-        content.addView(rangeText)
-        content.addView(correctionText)
-        content.addView(statusText)
-        content.addView(stopText)
+        content.addView(batterySeekBar)
 
+        correctionText = textView("", 18f)
+        content.addView(correctionText)
         val correctionButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
         correctionButtons.addView(button("Verbrauch -") {
-            navManager.updateCorrectionFactor(navManager.correctionFactor - 0.05)
+            correctionFactor = (correctionFactor - 0.05).coerceIn(0.7, 1.5)
+            updateEvStatus()
         })
         correctionButtons.addView(button("Verbrauch +") {
-            navManager.updateCorrectionFactor(navManager.correctionFactor + 0.05)
+            correctionFactor = (correctionFactor + 0.05).coerceIn(0.7, 1.5)
+            updateEvStatus()
         })
         content.addView(correctionButtons)
 
-        content.addView(button("Akku simulieren -10 %") {
-            val state = navManager.routeState.value
-            navManager.updateTelemetry(
-                location = state.currentLocation,
-                socPercent = (state.currentSocPercent - 10.0).coerceAtLeast(5.0),
-                remainingDistanceKm = state.remainingDistanceKm,
-                isOffline = state.isOfflineMode
-            )
-        })
-        content.addView(button("Anderer Ladestopp") {
-            navManager.handleVoiceCommand("verschieben")
-        })
+        rangeText = textView("", 18f)
+        statusText = textView("", 18f)
+        content.addView(rangeText)
+        content.addView(statusText)
 
         setContentView(ScrollView(this).apply {
             addView(content)
         })
 
+        updateEvStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasLocationPermission()) {
+            startLocationUpdates()
+        } else {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ),
+                REQUEST_LOCATION_PERMISSION
+            )
+        }
+    }
+
+    override fun onPause() {
+        if (hasLocationPermission()) {
+            locationManager.removeUpdates(locationListener)
+        }
+        super.onPause()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_LOCATION_PERMISSION && grantResults.any { it == PackageManager.PERMISSION_GRANTED }) {
+            startLocationUpdates()
+        } else if (requestCode == REQUEST_LOCATION_PERMISSION) {
+            gpsText.text = "Standortzugriff wurde nicht erlaubt"
+        }
+    }
+
+    private fun setDestinationFromInput() {
+        val query = destinationInput.text.toString().trim()
+        if (query.isEmpty()) {
+            destinationInput.error = "Bitte ein Ziel eingeben"
+            return
+        }
+        statusText.text = "Ziel wird gesucht …"
         uiScope.launch {
-            navManager.routeState.collect { state ->
-                render(state)
+            val point = withContext(Dispatchers.IO) { geocode(query) }
+            if (point == null) {
+                statusText.text = "Ziel konnte nicht gefunden werden"
+            } else {
+                destinationLocation = point
+                updateDistanceAndRange()
+                statusText.text = if (remainingDistanceKm == null) {
+                    "Ziel gesetzt. GPS wird für die Distanz gesucht …"
+                } else {
+                    "Ziel gesetzt. Navigation kann gestartet werden."
+                }
             }
         }
     }
 
-    private fun render(state: RouteState) {
-        val locale = Locale.GERMAN
-        batteryText.text = String.format(
-            locale,
-            "Akku: %.1f %% | Rest: %d km",
-            state.currentSocPercent,
-            state.remainingDistanceKm.toInt()
+    private fun startGoogleMapsNavigation() {
+        val query = destinationInput.text.toString().trim()
+        if (query.isEmpty()) {
+            destinationInput.error = "Bitte ein Ziel eingeben"
+            return
+        }
+        val uri = Uri.parse("google.navigation:q=${Uri.encode(query)}&mode=d")
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage("com.google.android.apps.maps")
+        }
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            statusText.text = "Google Maps ist nicht installiert"
+        }
+    }
+
+    private fun geocode(query: String): GeoPoint? {
+        val geocoder = Geocoder(this, Locale.GERMAN)
+        return try {
+            @Suppress("DEPRECATION")
+            val addresses = geocoder.getFromLocationName(query, 1)
+            addresses?.firstOrNull()?.let { GeoPoint(it.latitude, it.longitude) }
+        } catch (e: IOException) {
+            null
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun updateDistanceAndRange() {
+        val location = currentLocation
+        val destination = destinationLocation
+        if (location == null || destination == null) {
+            remainingDistanceKm = null
+            distanceText.text = if (destination == null) {
+                "Ziel noch nicht gesetzt"
+            } else {
+                "GPS wird für die Distanz gesucht …"
+            }
+            updateEvStatus()
+            return
+        }
+        val results = FloatArray(1)
+        Location.distanceBetween(
+            location.latitude,
+            location.longitude,
+            destination.latitude,
+            destination.longitude,
+            results
         )
+        val distanceKm = results[0] / 1000.0
+        remainingDistanceKm = distanceKm
+        distanceText.text = String.format(
+            Locale.GERMAN,
+            "Distanz bis Ziel (Luftlinie): %.1f km",
+            distanceKm
+        )
+        updateEvStatus()
+    }
+
+    private fun updateEvStatus() {
+        val usableRange = rangeCalculator.calculateUsableRangeKm(socPercent, correctionFactor)
+        batteryText.text = String.format(Locale.GERMAN, "Akku: %.0f %%", socPercent)
         rangeText.text = String.format(
-            locale,
-            "Nutzbare Reichweite: %d km",
-            navManager.getUsableRangeKm().toInt()
+            Locale.GERMAN,
+            "Nutzbare Reichweite: %.0f km",
+            usableRange
         )
         correctionText.text = String.format(
-            locale,
+            Locale.GERMAN,
             "Verbrauchsfaktor: %.2f",
-            navManager.correctionFactor
+            correctionFactor
         )
-        statusText.text = state.statusMessage
-        stopText.text = state.activeChargingStop?.let { stop ->
-            String.format(
-                locale,
-                "Ladestopp: %s\n%d Min Umweg · %.2f €/kWh · %d frei",
-                stop.name,
-                stop.detourMinutes,
-                stop.pricePerKWh,
-                stop.freePorts
-            )
-        } ?: "Kein Ladestopp ausgewählt"
+        val distance = remainingDistanceKm
+        if (distance == null) {
+            statusText.text = "Ziel und GPS für die Reichweitenprüfung nötig"
+            return
+        }
+        statusText.text = if (rangeCalculator.needsChargingStop(socPercent, distance, correctionFactor)) {
+            "Ladestopp empfohlen: Die Reichweite reicht nicht bis zum Ziel."
+        } else {
+            "Die Reichweite reicht für das Ziel."
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startLocationUpdates() {
+        if (!hasLocationPermission()) return
+        try {
+            locationManager.removeUpdates(locationListener)
+            val useGps = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) &&
+                checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val provider = if (useGps) LocationManager.GPS_PROVIDER else LocationManager.NETWORK_PROVIDER
+            locationManager.getLastKnownLocation(provider)?.let { locationListener.onLocationChanged(it) }
+            locationManager.requestLocationUpdates(provider, 5000L, 10f, locationListener)
+        } catch (e: SecurityException) {
+            gpsText.text = "Standortzugriff nicht verfügbar"
+        }
     }
 
     private fun textView(text: String, size: Float): TextView = TextView(this).apply {
@@ -126,45 +307,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         uiScope.cancel()
-        navManager.clear()
         super.onDestroy()
     }
-}
 
-private class PrototypeChargingApi : ChargingApiService {
-    override suspend fun searchStationsAlongRoute(
-        location: GeoPoint,
-        maxDetourMinutes: Int
-    ): List<ChargingStation> = listOf(
-        ChargingStation(
-            id = "nord",
-            name = "Ladepark Nord",
-            location = location,
-            powerKW = 50.0,
-            pricePerKWh = 0.45,
-            freePorts = 6,
-            totalPorts = 8,
-            detourMinutes = 2
-        ),
-        ChargingStation(
-            id = "sued",
-            name = "Stadtladen Süd",
-            location = location,
-            powerKW = 22.0,
-            pricePerKWh = 0.39,
-            freePorts = 4,
-            totalPorts = 6,
-            detourMinutes = 4
-        ),
-        ChargingStation(
-            id = "premium",
-            name = "Premium Laden",
-            location = location,
-            powerKW = 150.0,
-            pricePerKWh = 0.69,
-            freePorts = 8,
-            totalPorts = 10,
-            detourMinutes = 1
-        )
-    )
+    companion object {
+        private const val REQUEST_LOCATION_PERMISSION = 1001
+    }
 }

@@ -173,17 +173,6 @@ class NavigationManager(
     )
     val routeState: StateFlow<RouteState> = _routeState.asStateFlow()
 
-    val correctionFactor: Double
-        get() = config.manualCorrectionFactor
-
-    fun getUsableRangeKm(): Double {
-        val state = _routeState.value
-        return rangeCalculator.calculateUsableRangeKm(
-            socPercent = state.currentSocPercent,
-            correctionFactor = config.manualCorrectionFactor
-        )
-    }
-
     /**
      * Manuelle Anpassung des Verbrauchsfaktors direkt im Cockpit.
      */
