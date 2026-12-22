@@ -2,6 +2,7 @@ package de.evnav.spring
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -29,7 +30,8 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val rangeCalculator = RangeCalculator(VehicleConfig())
+    private val vehicleConfig = VehicleConfig()
+    private val rangeCalculator = RangeCalculator(vehicleConfig)
     private val chargingPlanner = ChargingPlanner()
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
 
@@ -92,7 +94,7 @@ class MainActivity : Activity() {
         content.addView(gpsText)
         content.addView(distanceText)
 
-        batteryText = textView("Akku: 85 %", 20f)
+        batteryText = textView("SoC für Planung: 85 %", 20f)
         val batterySeekBar = SeekBar(this).apply {
             max = 100
             progress = socPercent.toInt()
@@ -108,6 +110,9 @@ class MainActivity : Activity() {
         }
         content.addView(batteryText)
         content.addView(batterySeekBar)
+        content.addView(button("Ladestand am Stopp korrigieren") {
+            showSocCorrectionDialog()
+        })
 
         correctionText = textView("", 18f)
         content.addView(correctionText)
@@ -266,7 +271,7 @@ class MainActivity : Activity() {
 
     private fun updateEvStatus() {
         val usableRange = rangeCalculator.calculateUsableRangeKm(socPercent, correctionFactor)
-        batteryText.text = String.format(Locale.GERMAN, "Akku: %.0f %%", socPercent)
+        batteryText.text = String.format(Locale.GERMAN, "SoC für Planung: %.0f %%", socPercent)
         rangeText.text = String.format(
             Locale.GERMAN,
             "Nutzbare Reichweite: %.0f km",
@@ -314,7 +319,9 @@ class MainActivity : Activity() {
                     plannedStops = plan.stops
                     openStopRouteButton.isEnabled = true
                     val stop = plan.stops.first()
-                    stopText.text = "Fallback – alternative Station:\n${stop.name}\n${stop.detourFromRouteKm.toInt()} km vom Routenmittelpunkt\nKeine reservebasierte Etappenplanung möglich."
+                    val nextDistanceKm = plan.routeDistanceKm - stop.routePositionKm
+                    val requiredSoc = requiredSocForDistance(nextDistanceKm)
+                    stopText.text = "Fallback – alternative Station:\n${stop.name}\n${stop.detourFromRouteKm.toInt()} km vom Routenmittelpunkt\nNächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} %\nKeine reservebasierte Etappenplanung möglich."
                     statusText.text = "Stressfreie Planung nicht möglich – alternative Station angezeigt"
                 } else if (plan.stops.isEmpty()) {
                     plannedStops = emptyList()
@@ -332,8 +339,16 @@ class MainActivity : Activity() {
                         }
                         val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
                         val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
+                        val nextStop = plan.stops.getOrNull(index + 1)
+                        val nextDistanceKm = if (nextStop != null) {
+                            nextStop.routePositionKm - stop.routePositionKm
+                        } else {
+                            plan.routeDistanceKm - stop.routePositionKm
+                        }
+                        val requiredSoc = requiredSocForDistance(nextDistanceKm)
                         "${index + 1}. ${stop.name} ($techText$capacityText$priceText)\n" +
-                            "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km"
+                            "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
+                            "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)"
                     }.joinToString("\n")
                     stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"
                     val stopWord = if (plan.stops.size == 1) "Ladestopp" else "Ladestopps"
@@ -418,6 +433,31 @@ class MainActivity : Activity() {
         }
         statusText.text = "Google Maps konnte nicht geöffnet werden"
         return false
+    }
+
+    private fun showSocCorrectionDialog() {
+        val seekBar = SeekBar(this).apply {
+            max = 100
+            progress = socPercent.toInt()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ladestand am Stopp korrigieren")
+            .setView(seekBar)
+            .setPositiveButton("Speichern und neu planen") { _, _ ->
+                socPercent = seekBar.progress.toDouble()
+                updateEvStatus()
+                planChargingStops()
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun requiredSocForDistance(distanceKm: Double): Double {
+        val consumptionPerKm = vehicleConfig.baseConsumptionKWh100 * correctionFactor / 100.0
+        val requiredEnergyKWh = distanceKm.coerceAtLeast(0.0) * consumptionPerKm
+        val requiredSoc = vehicleConfig.safetyBufferPercent +
+            requiredEnergyKWh / vehicleConfig.batteryCapacityKWh * 100.0
+        return requiredSoc.coerceIn(0.0, 100.0)
     }
 
     private fun hasLocationPermission(): Boolean {
