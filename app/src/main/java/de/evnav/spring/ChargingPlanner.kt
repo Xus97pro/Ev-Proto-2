@@ -8,7 +8,6 @@ import java.net.URL
 import java.net.URLEncoder
 import kotlin.math.cos
 import kotlin.math.hypot
-import kotlin.math.toRadians
 
 data class PlannedChargingStop(
     val name: String,
@@ -74,7 +73,7 @@ class ChargingPlanner {
     }
 
     private fun detourFromRouteKm(station: GeoPoint, start: GeoPoint, end: GeoPoint): Double {
-        val latRad = start.latitude.toRadians()
+        val latRad = Math.toRadians(start.latitude)
         val dx = (end.longitude - start.longitude) * 111.32 * cos(latRad)
         val dy = (end.latitude - start.latitude) * 110.57
         val sx = (station.longitude - start.longitude) * 111.32 * cos(latRad)
