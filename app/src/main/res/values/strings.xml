@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">EV Navigation</string>
+    <string name="launcher_title">EV Navigation</string>
+    <string name="launcher_message">Der Prototyp wird im Car-Screen von Android Auto gestartet. Diese Aktivität dient dem Handy-Test.</string>
 </resources>
