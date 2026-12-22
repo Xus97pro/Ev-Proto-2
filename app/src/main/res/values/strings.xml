@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">EV Navigation</string>
     <string name="launcher_title">EV Navigation</string>
-    <string name="launcher_message">Ziel eingeben, Navigation starten und EV-Reichweite prüfen.</string>
+    <string name="launcher_message">Ziel eingeben, Navigation starten und Ladestopp planen.</string>
 </resources>

@@ -21,7 +21,7 @@ import java.util.Locale
 // ============================================================================
 data class VehicleConfig(
     val batteryCapacityKWh: Double = 24.0,     // Netto-Batteriekapazität
-    val baseConsumptionKWh100: Double = 16.0,  // Basisverbrauch kWh/100 km
+    val baseConsumptionKWh100: Double = 13.0,  // Basisverbrauch kWh/100 km
     val safetyBufferPercent: Double = 10.0,    // Fester Sicherheits-Puffer (%)
     val manualCorrectionFactor: Double = 1.0,  // Im Cockpit anpassbar (z. B. 0.85 bis 1.35)
     val maxPricePerKWh: Double = 0.50,         // Max. Kosten in EUR/kWh
@@ -177,7 +177,7 @@ class NavigationManager(
      * Manuelle Anpassung des Verbrauchsfaktors direkt im Cockpit.
      */
     fun updateCorrectionFactor(newFactor: Double) {
-        val clamped = newFactor.coerceIn(0.7, 1.5)
+        val clamped = newFactor.coerceIn(0.5, 1.5)
         config = config.copy(manualCorrectionFactor = clamped)
         recalculateIfNeeded()
     }
