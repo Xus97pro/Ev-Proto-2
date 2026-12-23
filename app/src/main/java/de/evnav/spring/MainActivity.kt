@@ -366,8 +366,10 @@ class MainActivity : Activity() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                statusText.text = "Ladestationssuche fehlgeschlagen: ${e.message ?: "Unbekannter Fehler"}"
-                stopText.text = "Bitte Netzwerk, GPS und Ziel prüfen"
+                plannedStops = emptyList()
+                openStopRouteButton.isEnabled = false
+                statusText.text = "Planung nicht möglich"
+                stopText.text = e.message ?: "Bitte Netzwerk, GPS und Ziel prüfen"
             }
         }
     }

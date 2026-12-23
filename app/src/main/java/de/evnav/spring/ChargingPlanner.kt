@@ -1,5 +1,6 @@
 package de.evnav.spring
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -227,6 +228,48 @@ class ChargingPlanner {
     ): List<PlannedChargingStop> {
         if (requestCount > 0) delay(REQUEST_DELAY_MS)
         requestCount += 1
+        val overpassStations = try {
+            searchOverpass(center, radiusKm)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+        if (overpassStations != null && overpassStations.isNotEmpty()) return overpassStations
+        return try {
+            searchNominatim(center, radiusKm)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw ChargingPlanningException(
+                "Ladestationssuche derzeit nicht erreichbar. Bitte später erneut versuchen."
+            )
+        }
+    }
+
+    private fun searchOverpass(center: GeoPoint, radiusKm: Double): List<PlannedChargingStop> {
+        val endpoints = listOf(
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter"
+        )
+        var lastError: Exception? = null
+        for (endpoint in endpoints) {
+            try {
+                return overpassRequest(endpoint, center, radiusKm)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IOException("Overpass nicht erreichbar")
+    }
+
+    private fun overpassRequest(
+        endpoint: String,
+        center: GeoPoint,
+        radiusKm: Double
+    ): List<PlannedChargingStop> {
         val margin = (radiusKm / 111.0).coerceIn(0.05, 2.0)
         val south = center.latitude - margin
         val west = center.longitude - margin
@@ -241,7 +284,7 @@ class ChargingPlanner {
             );
             out tags center;
         """.trimIndent()
-        val connection = URL("https://overpass-api.de/api/interpreter").openConnection() as HttpURLConnection
+        val connection = URL(endpoint).openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "POST"
             connection.doOutput = true
@@ -271,26 +314,74 @@ class ChargingPlanner {
                     centerObject?.optDouble("lon", Double.NaN) ?: Double.NaN
                 }
                 if (latitude.isNaN() || longitude.isNaN()) return@mapNotNull null
-                val name = tags.optString("name").ifEmpty {
-                    tags.optString("operator").ifEmpty { "Ladesäule" }
-                }
-                val capacity = tags.optString("capacity").toIntOrNull()
-                val isCCS = tags.has("socket:type2_combo") && tags.optString("socket:type2_combo") != "0"
-                val dcPowerKW = parsePower(tags.optString("socket:type2_combo:output"))
-                val acPowerKW = parsePower(tags.optString("socket:type2:output"))
-                val access = tags.optString("access").takeIf { it.isNotBlank() }
-                val isPublic = access == null || access !in listOf("customers", "private", "no")
-                val hasChaDeMo = tags.has("socket:chademo")
-                val operator = tags.optString("operator")
-                val brand = tags.optString("brand")
-                val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
-                    listOf(operator, brand, name).joinToString(" ")
+                plannedChargingStopFromOsmTags(
+                    latitude = latitude,
+                    longitude = longitude,
+                    tags = tags
                 )
-                val paymentEC = parseYes(tags.optString("payment:ec")) ||
-                    parseYes(tags.optString("payment:girocard"))
-                val paymentCreditCard = parseYes(tags.optString("payment:credit_card")) ||
-                    parseYes(tags.optString("payment:credit_cards"))
-                val paymentContactless = parseYes(tags.optString("payment:contactless"))
+            }
+            stations.sortedBy { distanceKm(it.location, center) }.take(200)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun searchNominatim(center: GeoPoint, radiusKm: Double): List<PlannedChargingStop> {
+        val margin = (radiusKm / 111.0).coerceIn(0.05, 2.0)
+        val viewbox = listOf(
+            center.longitude - margin,
+            center.latitude + margin,
+            center.longitude + margin,
+            center.latitude - margin
+        ).joinToString(",")
+        val parameters = listOf(
+            "q" to "charging station",
+            "format" to "jsonv2",
+            "extratags" to "1",
+            "viewbox" to viewbox,
+            "bounded" to "1",
+            "limit" to "50"
+        ).joinToString("&") { (key, value) ->
+            "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+        }
+        val connection = URL("https://nominatim.openstreetmap.org/search?$parameters").openConnection() as HttpURLConnection
+        return try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 15000
+            connection.setRequestProperty("User-Agent", "EVNavPrototype/1.0")
+            connection.setRequestProperty("Accept", "application/json")
+            val response = connection.inputStream.bufferedReader().use { it.readText() }
+            val array = JSONArray(response)
+            val stations = (0 until array.length()).mapNotNull { index ->
+                val element = array.getJSONObject(index)
+                if (element.optString("type") != "charging_station") return@mapNotNull null
+                val latitude = element.optString("lat").toDoubleOrNull() ?: return@mapNotNull null
+                val longitude = element.optString("lon").toDoubleOrNull() ?: return@mapNotNull null
+                val displayName = element.optString("display_name")
+                val name = element.optString("name").ifEmpty {
+                    displayName.substringBefore(',').ifEmpty { "Ladesäule" }
+                }
+                val extras = element.optJSONObject("extratags")
+                val capacity = extras?.optString("capacity")?.toIntOrNull()
+                val isCCS = extras?.let {
+                    it.has("socket:type2_combo") && it.optString("socket:type2_combo") != "0"
+                } == true
+                val dcPowerKW = parsePower(extras?.optString("socket:type2_combo:output"))
+                val acPowerKW = parsePower(extras?.optString("socket:type2:output"))
+                val access = extras?.optString("access")
+                val isPublic = access == null || access !in listOf("customers", "private", "no")
+                val hasChaDeMo = extras?.has("socket:chademo") == true
+                val operator = extras?.optString("operator").orEmpty()
+                val brand = extras?.optString("brand").orEmpty()
+                val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
+                    listOf(operator, brand, name, displayName).joinToString(" ")
+                )
+                val paymentEC = parseYes(extras?.optString("payment:ec")) ||
+                    parseYes(extras?.optString("payment:girocard"))
+                val paymentCreditCard = parseYes(extras?.optString("payment:credit_card")) ||
+                    parseYes(extras?.optString("payment:credit_cards"))
+                val paymentContactless = parseYes(extras?.optString("payment:contactless"))
                 PlannedChargingStop(
                     id = "$latitude,$longitude",
                     name = name,
@@ -313,6 +404,50 @@ class ChargingPlanner {
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun plannedChargingStopFromOsmTags(
+        latitude: Double,
+        longitude: Double,
+        tags: JSONObject
+    ): PlannedChargingStop {
+        val name = tags.optString("name").ifEmpty {
+            tags.optString("operator").ifEmpty { "Ladesäule" }
+        }
+        val capacity = tags.optString("capacity").toIntOrNull()
+        val isCCS = tags.has("socket:type2_combo") && tags.optString("socket:type2_combo") != "0"
+        val dcPowerKW = parsePower(tags.optString("socket:type2_combo:output"))
+        val acPowerKW = parsePower(tags.optString("socket:type2:output"))
+        val access = tags.optString("access").takeIf { it.isNotBlank() }
+        val isPublic = access == null || access !in listOf("customers", "private", "no")
+        val hasChaDeMo = tags.has("socket:chademo")
+        val operator = tags.optString("operator")
+        val brand = tags.optString("brand")
+        val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
+            listOf(operator, brand, name).joinToString(" ")
+        )
+        val paymentEC = parseYes(tags.optString("payment:ec")) ||
+            parseYes(tags.optString("payment:girocard"))
+        val paymentCreditCard = parseYes(tags.optString("payment:credit_card")) ||
+            parseYes(tags.optString("payment:credit_cards"))
+        val paymentContactless = parseYes(tags.optString("payment:contactless"))
+        return PlannedChargingStop(
+            id = "$latitude,$longitude",
+            name = name,
+            location = GeoPoint(latitude, longitude),
+            routePositionKm = 0.0,
+            detourFromRouteKm = 0.0,
+            capacity = capacity,
+            isCCS = isCCS,
+            dcPowerKW = dcPowerKW,
+            acPowerKW = acPowerKW,
+            isPublic = isPublic,
+            hasChaDeMo = hasChaDeMo,
+            pricePriority = pricePriority,
+            paymentEC = paymentEC,
+            paymentCreditCard = paymentCreditCard,
+            paymentContactless = paymentContactless
+        )
     }
 
     private fun pointAtDistance(coordinates: List<GeoPoint>, distanceKm: Double): GeoPoint {
