@@ -43,9 +43,11 @@ class MainActivity : Activity() {
     private lateinit var correctionText: TextView
     private lateinit var statusText: TextView
     private lateinit var stopText: TextView
+    private lateinit var alternativesContainer: LinearLayout
     private lateinit var openStopRouteButton: Button
 
     private var plannedStops: List<PlannedChargingStop> = emptyList()
+    private var plannedRouteDistanceKm: Double = 0.0
     private var currentLocation: Location? = null
     private var destinationLocation: GeoPoint? = null
     private var remainingDistanceKm: Double? = null
@@ -136,6 +138,10 @@ class MainActivity : Activity() {
 
         stopText = textView("Noch keine Ladestopps geplant", 18f)
         content.addView(stopText)
+        alternativesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(alternativesContainer)
         content.addView(button("Ladestopps entlang Route planen") {
             planChargingStops()
         })
@@ -201,6 +207,7 @@ class MainActivity : Activity() {
             } else {
                 destinationLocation = point
                 plannedStops = emptyList()
+                alternativesContainer.removeAllViews()
                 openStopRouteButton.isEnabled = false
                 stopText.text = "Noch keine Ladestopps geplant"
                 updateDistanceAndRange()
@@ -302,6 +309,7 @@ class MainActivity : Activity() {
             return
         }
         statusText.text = "Ladestationen und Route werden berechnet …"
+        alternativesContainer.removeAllViews()
         uiScope.launch {
             try {
                 val plan = chargingPlanner.findChargingPlan(
@@ -330,31 +338,9 @@ class MainActivity : Activity() {
                     statusText.text = "Stressfrei ohne Ladestopp erreichbar (${plan.routeDistanceKm.toInt()} km geschätzt)"
                 } else {
                     plannedStops = plan.stops
+                    plannedRouteDistanceKm = plan.routeDistanceKm
                     openStopRouteButton.isEnabled = true
-                    val stopLines = plan.stops.mapIndexed { index, stop ->
-                        val techText = if (stop.isCCS) {
-                            stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
-                        } else {
-                            "AC/public"
-                        }
-                        val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
-                        val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
-                        val paymentText = paymentInfo(stop)
-                        val nextStop = plan.stops.getOrNull(index + 1)
-                        val nextDistanceKm = if (nextStop != null) {
-                            nextStop.routePositionKm - stop.routePositionKm
-                        } else {
-                            plan.routeDistanceKm - stop.routePositionKm
-                        }
-                        val requiredSoc = requiredSocForDistance(nextDistanceKm)
-                        val alternativeText = stop.alternative?.let { alternative ->
-                            "\nAlternative: ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
-                        } ?: "\nAlternative: keine gefunden"
-                        "${index + 1}. ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
-                            "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
-                            "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
-                    }.joinToString("\n")
-                    stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plan.routeDistanceKm.toInt()} km"
+                    renderPlannedStops()
                     val stopWord = if (plan.stops.size == 1) "Ladestopp" else "Ladestopps"
                     statusText.text = "Stressfrei mit ${plan.stops.size} $stopWord geplant"
                 }
@@ -371,6 +357,78 @@ class MainActivity : Activity() {
                 statusText.text = "Planung nicht möglich"
                 stopText.text = e.message ?: "Bitte Netzwerk, GPS und Ziel prüfen"
             }
+        }
+    }
+
+    private fun renderPlannedStops() {
+        val stopLines = buildStopLines(plannedStops, plannedRouteDistanceKm)
+        stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plannedRouteDistanceKm.toInt()} km"
+        renderAlternativeButtons()
+    }
+
+    private fun buildStopLines(stops: List<PlannedChargingStop>, routeDistanceKm: Double): String {
+        return stops.mapIndexed { index, stop ->
+            val techText = if (stop.isCCS) {
+                stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
+            } else {
+                "AC/public"
+            }
+            val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
+            val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
+            val paymentText = paymentInfo(stop)
+            val nextStop = stops.getOrNull(index + 1)
+            val nextDistanceKm = if (nextStop != null) {
+                nextStop.routePositionKm - stop.routePositionKm
+            } else {
+                routeDistanceKm - stop.routePositionKm
+            }
+            val requiredSoc = requiredSocForDistance(nextDistanceKm)
+            val alternativeText = stop.alternative?.let { alternative ->
+                "\nAlternative: ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
+            } ?: "\nAlternative: keine gefunden"
+            "${index + 1}. ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
+                "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
+                "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
+        }.joinToString("\n")
+    }
+
+    private fun renderAlternativeButtons() {
+        alternativesContainer.removeAllViews()
+        plannedStops.forEachIndexed { index, stop ->
+            if (stop.alternative != null) {
+                alternativesContainer.addView(button("Alternative zu Stopp ${index + 1} verwenden") {
+                    selectAlternative(index)
+                })
+            }
+        }
+    }
+
+    private fun selectAlternative(index: Int) {
+        val current = plannedStops.getOrNull(index) ?: return
+        val alternative = current.alternative ?: return
+        plannedStops = plannedStops.toMutableList().also {
+            it[index] = alternative.copy(alternative = current)
+        }
+        recalculatePlannedStopMetrics()
+        renderPlannedStops()
+        statusText.text = "Alternative zu Stopp ${index + 1} übernommen"
+    }
+
+    private fun recalculatePlannedStopMetrics() {
+        val currentRangeKm = rangeCalculator.calculateUsableRangeKm(socPercent, correctionFactor)
+        val fullChargeRangeKm = rangeCalculator.calculateUsableRangeKm(100.0, correctionFactor)
+        var legStartKm = 0.0
+        var rangeAtLegStartKm = currentRangeKm
+        plannedStops = plannedStops.map { stop ->
+            val legDistanceKm = stop.routePositionKm - legStartKm
+            val updated = stop.copy(
+                legDistanceKm = legDistanceKm,
+                rangeAtLegStartKm = rangeAtLegStartKm,
+                rangeAfterLegKm = rangeAtLegStartKm - legDistanceKm
+            )
+            legStartKm = stop.routePositionKm
+            rangeAtLegStartKm = fullChargeRangeKm
+            updated
         }
     }
 

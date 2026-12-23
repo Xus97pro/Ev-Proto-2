@@ -55,6 +55,7 @@ private data class RouteGeometry(
 class ChargingPlanner {
     private val rangeCalculator = RangeCalculator(VehicleConfig())
     private var requestCount = 0
+    private val stationCache = mutableMapOf<String, List<PlannedChargingStop>>()
 
     suspend fun findChargingPlan(
         start: GeoPoint,
@@ -226,6 +227,8 @@ class ChargingPlanner {
         center: GeoPoint,
         radiusKm: Double
     ): List<PlannedChargingStop> {
+        val cacheKey = "$center,$radiusKm"
+        stationCache[cacheKey]?.let { return it }
         if (requestCount > 0) delay(REQUEST_DELAY_MS)
         requestCount += 1
         val overpassStations = try {
@@ -235,9 +238,14 @@ class ChargingPlanner {
         } catch (e: Exception) {
             null
         }
-        if (overpassStations != null && overpassStations.isNotEmpty()) return overpassStations
+        if (overpassStations != null && overpassStations.isNotEmpty()) {
+            stationCache[cacheKey] = overpassStations
+            return overpassStations
+        }
         return try {
-            searchNominatim(center, radiusKm)
+            val nominatimStations = searchNominatim(center, radiusKm)
+            stationCache[cacheKey] = nominatimStations
+            nominatimStations
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -276,7 +284,7 @@ class ChargingPlanner {
         val north = center.latitude + margin
         val east = center.longitude + margin
         val overpassQuery = """
-            [out:json][timeout:60];
+            [out:json][timeout:25];
             (
               node["amenity"="charging_station"]($south,$west,$north,$east);
               way["amenity"="charging_station"]($south,$west,$north,$east);
@@ -288,8 +296,8 @@ class ChargingPlanner {
         return try {
             connection.requestMethod = "POST"
             connection.doOutput = true
-            connection.connectTimeout = 30000
-            connection.readTimeout = 60000
+            connection.connectTimeout = 10000
+            connection.readTimeout = 20000
             connection.setRequestProperty("User-Agent", "EVNavPrototype/1.0")
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
@@ -347,8 +355,8 @@ class ChargingPlanner {
         val connection = URL("https://nominatim.openstreetmap.org/search?$parameters").openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "GET"
-            connection.connectTimeout = 15000
-            connection.readTimeout = 15000
+            connection.connectTimeout = 10000
+            connection.readTimeout = 10000
             connection.setRequestProperty("User-Agent", "EVNavPrototype/1.0")
             connection.setRequestProperty("Accept", "application/json")
             val response = connection.inputStream.bufferedReader().use { it.readText() }
