@@ -32,6 +32,7 @@ data class PlannedChargingStop(
     val acPowerKW: Double? = null,
     val isPublic: Boolean = true,
     val hasChaDeMo: Boolean = false,
+    val hasType2: Boolean = false,
     val pricePriority: Boolean = false,
     val paymentEC: Boolean = false,
     val paymentCreditCard: Boolean = false,
@@ -104,7 +105,8 @@ class ChargingPlanner {
                 legStartKm = legStartKm,
                 maxLegKm = maxLegKm,
                 usedIds = usedIds,
-                searchRadiusKm = LARGE_SEARCH_RADIUS_KM
+                searchRadiusKm = LARGE_SEARCH_RADIUS_KM,
+                maxDetourKm = FALLBACK_MAX_DETOUR_KM
             ) ?: break
             val legDistanceKm = candidate.routePositionKm - legStartKm
             selected += candidate.copy(
@@ -197,7 +199,8 @@ class ChargingPlanner {
         legStartKm: Double,
         maxLegKm: Double,
         usedIds: Set<String>,
-        searchRadiusKm: Double = SEARCH_RADIUS_KM
+        searchRadiusKm: Double = SEARCH_RADIUS_KM,
+        maxDetourKm: Double = MAX_DETOUR_KM
     ): PlannedChargingStop? {
         val center = pointAtDistance(routeCoordinates, targetKm)
         val fallbackStations = searchChargingStationsAround(center, searchRadiusKm)
@@ -211,7 +214,7 @@ class ChargingPlanner {
             }
             .filter {
                 it.id !in usedIds &&
-                it.detourFromRouteKm <= MAX_DETOUR_KM &&
+                it.detourFromRouteKm <= maxDetourKm &&
                 it.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM &&
                 it.routePositionKm - legStartKm <= maxLegKm &&
                 it.routePositionKm <= routeDistanceKm
@@ -380,6 +383,7 @@ class ChargingPlanner {
                 val access = extras?.optString("access")
                 val isPublic = access == null || access !in listOf("customers", "private", "no")
                 val hasChaDeMo = extras?.has("socket:chademo") == true
+                val hasType2 = extras?.has("socket:type2") == true
                 val operator = extras?.optString("operator").orEmpty()
                 val brand = extras?.optString("brand").orEmpty()
                 val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
@@ -402,6 +406,7 @@ class ChargingPlanner {
                     acPowerKW = acPowerKW,
                     isPublic = isPublic,
                     hasChaDeMo = hasChaDeMo,
+                    hasType2 = hasType2,
                     pricePriority = pricePriority,
                     paymentEC = paymentEC,
                     paymentCreditCard = paymentCreditCard,
@@ -429,6 +434,7 @@ class ChargingPlanner {
         val access = tags.optString("access").takeIf { it.isNotBlank() }
         val isPublic = access == null || access !in listOf("customers", "private", "no")
         val hasChaDeMo = tags.has("socket:chademo")
+        val hasType2 = tags.has("socket:type2")
         val operator = tags.optString("operator")
         val brand = tags.optString("brand")
         val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
@@ -451,6 +457,7 @@ class ChargingPlanner {
             acPowerKW = acPowerKW,
             isPublic = isPublic,
             hasChaDeMo = hasChaDeMo,
+            hasType2 = hasType2,
             pricePriority = pricePriority,
             paymentEC = paymentEC,
             paymentCreditCard = paymentCreditCard,
@@ -534,7 +541,9 @@ class ChargingPlanner {
         if (fast.isNotEmpty()) return fast
         val unknownDC = candidates.filter { it.isCCS && it.dcPowerKW == null }
         if (unknownDC.isNotEmpty()) return unknownDC
-        return candidates.filter { isPublicAC(it) }
+        val unknownConnector = candidates.filter { isConnectorUnknown(it) }
+        if (unknownConnector.isNotEmpty()) return unknownConnector
+        return candidates.filter { isExplicitAC(it) }
     }
 
     private fun candidateScore(station: PlannedChargingStop, targetKm: Double): Double {
@@ -549,8 +558,12 @@ class ChargingPlanner {
         return station.isCCS && station.dcPowerKW?.let { it >= MIN_FAST_DC_KW } == true
     }
 
-    private fun isPublicAC(station: PlannedChargingStop): Boolean {
-        return !station.isCCS && station.isPublic && !station.hasChaDeMo
+    private fun isConnectorUnknown(station: PlannedChargingStop): Boolean {
+        return !station.isCCS && !station.hasChaDeMo && !station.hasType2 && station.isPublic
+    }
+
+    private fun isExplicitAC(station: PlannedChargingStop): Boolean {
+        return !station.isCCS && !station.hasChaDeMo && station.hasType2 && station.isPublic
     }
 
     private fun capacityBonus(station: PlannedChargingStop): Double {
@@ -578,8 +591,9 @@ class ChargingPlanner {
         const val ARRIVAL_RESERVE_KM = 20.0
         const val LEG_RESERVE_KM = 10.0
         const val MIN_LEG_KM = 20.0
-        const val MIN_STOP_DISTANCE_KM = 5.0
-        const val MAX_DETOUR_KM = 5.0
+        const val MIN_STOP_DISTANCE_KM = 3.0
+        const val MAX_DETOUR_KM = 8.0
+        const val FALLBACK_MAX_DETOUR_KM = 15.0
         const val MIN_FAST_DC_KW = 40.0
         const val MAX_STOPS = 6
         const val SEARCH_RADIUS_KM = 30.0

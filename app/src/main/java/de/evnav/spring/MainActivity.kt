@@ -368,10 +368,10 @@ class MainActivity : Activity() {
 
     private fun buildStopLines(stops: List<PlannedChargingStop>, routeDistanceKm: Double): String {
         return stops.mapIndexed { index, stop ->
-            val techText = if (stop.isCCS) {
-                stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
-            } else {
-                "AC/public"
+            val techText = when {
+                stop.isCCS -> stop.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
+                stop.hasType2 -> "AC/public"
+                else -> "Stecker unbekannt, bitte prüfen"
             }
             val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
             val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
