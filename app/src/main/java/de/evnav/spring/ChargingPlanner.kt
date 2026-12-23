@@ -57,18 +57,41 @@ class ChargingPlanner {
     private val rangeCalculator = RangeCalculator(VehicleConfig())
     private var requestCount = 0
     private val stationCache = mutableMapOf<String, List<PlannedChargingStop>>()
+    private var routeCacheKey: String? = null
+    private var routeCache: RouteGeometry? = null
 
     suspend fun findChargingPlan(
         start: GeoPoint,
         destination: GeoPoint,
         socPercent: Double,
         correctionFactor: Double
+    ): ChargingPlan? {
+        val initialPlan = findChargingPlanInternal(start, destination, socPercent, correctionFactor, 0.0)
+        if (initialPlan != null && !initialPlan.isFallback && !isDistributionPoor(initialPlan)) return initialPlan
+        val lookaheadPlans = mutableListOf<ChargingPlan>()
+        for (offset in listOf(10.0, 20.0, 30.0, 40.0)) {
+            val plan = findChargingPlanInternal(start, destination, socPercent, correctionFactor, offset)
+            if (plan != null && !plan.isFallback) lookaheadPlans += plan
+        }
+        val candidates = lookaheadPlans + listOfNotNull(initialPlan?.takeIf { !it.isFallback })
+        val best = candidates.minByOrNull { planQuality(it) }
+        if (best != null) return best
+        if (initialPlan != null) return initialPlan
+        throw ChargingPlanningException("Keine geeignete Ladestoppplanung gefunden.")
+    }
+
+    private suspend fun findChargingPlanInternal(
+        start: GeoPoint,
+        destination: GeoPoint,
+        socPercent: Double,
+        correctionFactor: Double,
+        firstStopOffsetKm: Double
     ): ChargingPlan? = withContext(Dispatchers.IO) {
         val straightDistanceKm = distanceKm(start, destination)
         if (straightDistanceKm <= 0.0) {
             throw ChargingPlanningException("Start und Ziel sind identisch oder ungültig.")
         }
-        val route = fetchRoute(start, destination)
+        val route = fetchRouteCached(start, destination)
         val routeDistanceKm = route?.distanceKm ?: straightDistanceKm * ROUTE_FACTOR
         val routeCoordinates = route?.coordinates ?: listOf(start, destination)
         val requiredDistanceKm = routeDistanceKm + ARRIVAL_RESERVE_KM
@@ -90,15 +113,26 @@ class ChargingPlanner {
         var remainingKm = requiredDistanceKm
         while (remainingKm > rangeAtLegStartKm && selected.size < MAX_STOPS) {
             val maxLegKm = rangeAtLegStartKm - LEG_RESERVE_KM
-            val targetKm = legStartKm + maxLegKm.coerceAtLeast(MIN_LEG_KM)
-            val candidate = findCandidate(
-                routeCoordinates = routeCoordinates,
-                routeDistanceKm = routeDistanceKm,
-                targetKm = targetKm,
-                legStartKm = legStartKm,
-                maxLegKm = maxLegKm,
-                usedIds = usedIds
-            ) ?: findCandidate(
+            val baseTargetKm = legStartKm + maxLegKm.coerceAtLeast(MIN_LEG_KM)
+            val targetKm = if (selected.isEmpty()) {
+                (baseTargetKm - firstStopOffsetKm).coerceAtLeast(legStartKm + MIN_STOP_DISTANCE_KM)
+            } else {
+                baseTargetKm
+            }
+            var candidate: PlannedChargingStop? = null
+            for (offset in listOf(0.0, 10.0, 20.0, 30.0, 40.0)) {
+                val adjustedTargetKm = (targetKm - offset).coerceAtLeast(legStartKm + MIN_STOP_DISTANCE_KM)
+                candidate = findCandidate(
+                    routeCoordinates = routeCoordinates,
+                    routeDistanceKm = routeDistanceKm,
+                    targetKm = adjustedTargetKm,
+                    legStartKm = legStartKm,
+                    maxLegKm = maxLegKm,
+                    usedIds = usedIds
+                )
+                if (candidate != null) break
+            }
+            candidate = candidate ?: findCandidate(
                 routeCoordinates = routeCoordinates,
                 routeDistanceKm = routeDistanceKm,
                 targetKm = targetKm,
@@ -123,6 +157,37 @@ class ChargingPlanner {
             return@withContext findFallbackPlan(start, destination, routeDistanceKm, routeCoordinates)
         }
         ChargingPlan(selected, routeDistanceKm)
+    }
+
+    private suspend fun fetchRouteCached(start: GeoPoint, destination: GeoPoint): RouteGeometry? {
+        val key = "$start,$destination"
+        if (routeCacheKey == key) return routeCache
+        val route = fetchRoute(start, destination)
+        routeCacheKey = key
+        routeCache = route
+        return route
+    }
+
+    private fun planQuality(plan: ChargingPlan): Double {
+        val totalDetourKm = plan.stops.sumOf { it.detourFromRouteKm }
+        val legVariance = if (plan.stops.size > 1) {
+            val legs = plan.stops.map { it.legDistanceKm }
+            val mean = legs.average()
+            legs.sumOf { (it - mean) * (it - mean) } / legs.size
+        } else {
+            0.0
+        }
+        return plan.stops.size * 100.0 + totalDetourKm * 5.0 + legVariance * 0.1
+    }
+
+    private fun isDistributionPoor(plan: ChargingPlan): Boolean {
+        if (plan.stops.isEmpty()) return false
+        if (plan.stops.size == 1 && plan.routeDistanceKm > 150.0) return true
+        val legs = plan.stops.map { it.legDistanceKm } +
+            (plan.routeDistanceKm - plan.stops.last().routePositionKm)
+        val mean = legs.average()
+        val variance = legs.sumOf { (it - mean) * (it - mean) } / legs.size
+        return variance > 2500.0
     }
 
     private suspend fun fetchRoute(start: GeoPoint, destination: GeoPoint): RouteGeometry? =
@@ -170,13 +235,13 @@ class ChargingPlanner {
         destination: GeoPoint,
         routeDistanceKm: Double,
         routeCoordinates: List<GeoPoint>
-    ): ChargingPlan {
+    ): ChargingPlan? {
         val center = pointAtDistance(routeCoordinates, routeDistanceKm / 2.0)
         val fallbackStations = searchChargingStationsAround(center, LARGE_SEARCH_RADIUS_KM)
         val pool = selectPool(fallbackStations)
         val best = pool.minByOrNull {
             distanceKm(it.location, center) - capacityBonus(it) - priceBonus(it) - paymentBonus(it)
-        } ?: throw ChargingPlanningException("Keine geeigneten Ladesäulen in Routennähe gefunden.")
+        } ?: return null
         return ChargingPlan(
             stops = listOf(
                 best.copy(
