@@ -168,12 +168,7 @@ class ChargingPlanner {
         routeCoordinates: List<GeoPoint>
     ): ChargingPlan {
         val center = pointAtDistance(routeCoordinates, routeDistanceKm / 2.0)
-        val stations = searchChargingStationsAround(center, LARGE_SEARCH_RADIUS_KM, "charging station")
-        val fallbackStations = if (stations.isEmpty()) {
-            searchChargingStationsAround(center, LARGE_SEARCH_RADIUS_KM, "Ladesäule")
-        } else {
-            stations
-        }
+        val fallbackStations = searchChargingStationsAround(center, LARGE_SEARCH_RADIUS_KM)
         val pool = selectPool(fallbackStations)
         val best = pool.minByOrNull {
             distanceKm(it.location, center) - capacityBonus(it) - priceBonus(it) - paymentBonus(it)
@@ -203,12 +198,7 @@ class ChargingPlanner {
         searchRadiusKm: Double = SEARCH_RADIUS_KM
     ): PlannedChargingStop? {
         val center = pointAtDistance(routeCoordinates, targetKm)
-        val stations = searchChargingStationsAround(center, searchRadiusKm, "charging station")
-        val fallbackStations = if (stations.isEmpty()) {
-            searchChargingStationsAround(center, searchRadiusKm, "Ladesäule")
-        } else {
-            stations
-        }
+        val fallbackStations = searchChargingStationsAround(center, searchRadiusKm)
         val candidates = fallbackStations
             .map { station ->
                 val projection = projectOnRoute(station.location, routeCoordinates)
@@ -233,66 +223,74 @@ class ChargingPlanner {
 
     private suspend fun searchChargingStationsAround(
         center: GeoPoint,
-        radiusKm: Double,
-        query: String
+        radiusKm: Double
     ): List<PlannedChargingStop> {
         if (requestCount > 0) delay(REQUEST_DELAY_MS)
         requestCount += 1
         val margin = (radiusKm / 111.0).coerceIn(0.05, 2.0)
-        val viewbox = listOf(
-            center.longitude - margin,
-            center.latitude + margin,
-            center.longitude + margin,
-            center.latitude - margin
-        ).joinToString(",")
-        val parameters = listOf(
-            "q" to query,
-            "format" to "jsonv2",
-            "extratags" to "1",
-            "viewbox" to viewbox,
-            "bounded" to "1",
-            "limit" to "20"
-        ).joinToString("&") { (key, value) ->
-            "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
-        }
-        val connection = URL("https://nominatim.openstreetmap.org/search?$parameters").openConnection() as HttpURLConnection
+        val south = center.latitude - margin
+        val west = center.longitude - margin
+        val north = center.latitude + margin
+        val east = center.longitude + margin
+        val overpassQuery = """
+            [out:json][timeout:60];
+            (
+              node["amenity"="charging_station"]($south,$west,$north,$east);
+              way["amenity"="charging_station"]($south,$west,$north,$east);
+              relation["amenity"="charging_station"]($south,$west,$north,$east);
+            );
+            out tags center;
+        """.trimIndent()
+        val connection = URL("https://overpass-api.de/api/interpreter").openConnection() as HttpURLConnection
         return try {
-            connection.requestMethod = "GET"
-            connection.connectTimeout = 15000
-            connection.readTimeout = 15000
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.connectTimeout = 30000
+            connection.readTimeout = 60000
             connection.setRequestProperty("User-Agent", "EVNavPrototype/1.0")
             connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            val body = "data=${URLEncoder.encode(overpassQuery, "UTF-8")}"
+            connection.outputStream.use { it.write(body.toByteArray()) }
             val response = connection.inputStream.bufferedReader().use { it.readText() }
-            val array = JSONArray(response)
-            (0 until array.length()).mapNotNull { index ->
-                val element = array.getJSONObject(index)
-                if (element.optString("type") != "charging_station") return@mapNotNull null
-                val latitude = element.optString("lat").toDoubleOrNull() ?: return@mapNotNull null
-                val longitude = element.optString("lon").toDoubleOrNull() ?: return@mapNotNull null
-                val displayName = element.optString("display_name")
-                val name = element.optString("name").ifEmpty {
-                    displayName.substringBefore(',').ifEmpty { "Ladesäule" }
+            val root = JSONObject(response)
+            val elements = root.getJSONArray("elements")
+            val stations = (0 until elements.length()).mapNotNull { index ->
+                val element = elements.getJSONObject(index)
+                val tags = element.optJSONObject("tags") ?: return@mapNotNull null
+                if (tags.optString("amenity") != "charging_station") return@mapNotNull null
+                val centerObject = element.optJSONObject("center")
+                val latitude = if (element.has("lat")) {
+                    element.optDouble("lat", Double.NaN)
+                } else {
+                    centerObject?.optDouble("lat", Double.NaN) ?: Double.NaN
                 }
-                val extras = element.optJSONObject("extratags")
-                val capacity = extras?.optString("capacity")?.toIntOrNull()
-                val isCCS = extras?.let {
-                    it.has("socket:type2_combo") && it.optString("socket:type2_combo") != "0"
-                } == true
-                val dcPowerKW = parsePower(extras?.optString("socket:type2_combo:output"))
-                val acPowerKW = parsePower(extras?.optString("socket:type2:output"))
-                val access = extras?.optString("access")
+                val longitude = if (element.has("lon")) {
+                    element.optDouble("lon", Double.NaN)
+                } else {
+                    centerObject?.optDouble("lon", Double.NaN) ?: Double.NaN
+                }
+                if (latitude.isNaN() || longitude.isNaN()) return@mapNotNull null
+                val name = tags.optString("name").ifEmpty {
+                    tags.optString("operator").ifEmpty { "Ladesäule" }
+                }
+                val capacity = tags.optString("capacity").toIntOrNull()
+                val isCCS = tags.has("socket:type2_combo") && tags.optString("socket:type2_combo") != "0"
+                val dcPowerKW = parsePower(tags.optString("socket:type2_combo:output"))
+                val acPowerKW = parsePower(tags.optString("socket:type2:output"))
+                val access = tags.optString("access").takeIf { it.isNotBlank() }
                 val isPublic = access == null || access !in listOf("customers", "private", "no")
-                val hasChaDeMo = extras?.has("socket:chademo") == true
-                val operator = extras?.optString("operator").orEmpty()
-                val brand = extras?.optString("brand").orEmpty()
+                val hasChaDeMo = tags.has("socket:chademo")
+                val operator = tags.optString("operator")
+                val brand = tags.optString("brand")
                 val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
-                    listOf(operator, brand, name, displayName).joinToString(" ")
+                    listOf(operator, brand, name).joinToString(" ")
                 )
-                val paymentEC = parseYes(extras?.optString("payment:ec")) ||
-                    parseYes(extras?.optString("payment:girocard"))
-                val paymentCreditCard = parseYes(extras?.optString("payment:credit_card")) ||
-                    parseYes(extras?.optString("payment:credit_cards"))
-                val paymentContactless = parseYes(extras?.optString("payment:contactless"))
+                val paymentEC = parseYes(tags.optString("payment:ec")) ||
+                    parseYes(tags.optString("payment:girocard"))
+                val paymentCreditCard = parseYes(tags.optString("payment:credit_card")) ||
+                    parseYes(tags.optString("payment:credit_cards"))
+                val paymentContactless = parseYes(tags.optString("payment:contactless"))
                 PlannedChargingStop(
                     id = "$latitude,$longitude",
                     name = name,
@@ -311,6 +309,7 @@ class ChargingPlanner {
                     paymentContactless = paymentContactless
                 )
             }
+            stations.sortedBy { distanceKm(it.location, center) }.take(200)
         } finally {
             connection.disconnect()
         }
