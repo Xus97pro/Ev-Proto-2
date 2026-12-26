@@ -14,6 +14,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
+import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextWatcher
@@ -54,6 +55,7 @@ class MainActivity : Activity() {
     private val vehicleConfig = VehicleConfig()
     private val rangeCalculator = RangeCalculator(vehicleConfig)
     private val chargingPlanner = ChargingPlanner()
+    private val favoriteStationStore by lazy { FavoriteStationStore(this) }
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
 
     private lateinit var destinationInput: EditText
@@ -75,6 +77,9 @@ class MainActivity : Activity() {
 
     private var plannedStops: List<PlannedChargingStop> = emptyList()
     private var routeBrandStationResult: RouteBrandStationResult? = null
+    private var displayedRouteBrandStations: List<PlannedChargingStop> = emptyList()
+    private var favoriteStations: List<PlannedChargingStop> = emptyList()
+    private var stationFilters = StationFilters()
     private var plannedRouteDistanceKm: Double = 0.0
     private var currentLocation: Location? = null
     private var destinationLocation: GeoPoint? = null
@@ -98,6 +103,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        favoriteStations = favoriteStationStore.load()
 
         val padding = (24 * resources.displayMetrics.density).toInt()
         val content = LinearLayout(this).apply {
@@ -201,6 +207,12 @@ class MainActivity : Activity() {
         content.addView(button("Jet-/Lidl-Lader entlang Route auflisten") {
             listRouteBrandStations()
         })
+        content.addView(button("Stationsfilter") {
+            showStationFilterDialog()
+        })
+        content.addView(button("Favoriten anzeigen") {
+            showFavoritesDialog()
+        })
         routeBrandListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -290,6 +302,8 @@ class MainActivity : Activity() {
         suggestionsContainer.removeAllViews()
         stopText.text = "Noch keine Ladestopps geplant"
         routeBrandStationResult = null
+        displayedRouteBrandStations = emptyList()
+        stationFilters = StationFilters()
         routeBrandListContainer.removeAllViews()
         routeMapView.clear()
         updateDistanceAndRange()
@@ -507,6 +521,7 @@ class MainActivity : Activity() {
         }
         statusText.text = "Jet-/Lidl-Lader entlang der Route werden gesucht …"
         routeBrandStationResult = null
+        displayedRouteBrandStations = emptyList()
         showRouteBrandListMessage("Suche läuft …")
         routeMapView.clear()
         uiScope.launch {
@@ -517,11 +532,11 @@ class MainActivity : Activity() {
                 )
                 routeBrandStationResult = result
                 renderRouteBrandStationList(result)
-                routeMapView.updateRoute(result.routeCoordinates, result.stations)
-                statusText.text = if (result.stations.isEmpty()) {
-                    "Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden"
+                routeMapView.updateRoute(result.routeCoordinates, displayedRouteBrandStations)
+                statusText.text = if (displayedRouteBrandStations.isEmpty()) {
+                    "Keine Jet-/Lidl-Lader entsprechen der aktuellen Auswahl"
                 } else {
-                    "${result.stations.size} Jet-/Lidl-Lader gefunden – Tippen zum Zuweisen als Alternative"
+                    "${displayedRouteBrandStations.size} von ${result.stations.size} Stationen angezeigt – Tippen für Details"
                 }
             } catch (e: ChargingPlanningException) {
                 showRouteBrandListMessage(e.message ?: "Routenliste nicht möglich")
@@ -585,7 +600,9 @@ class MainActivity : Activity() {
 
     private fun renderRouteBrandStationList(result: RouteBrandStationResult) {
         routeBrandListContainer.removeAllViews()
-        if (result.stations.isEmpty()) {
+        val stations = result.stations.filter { stationFilters.matches(it, favoriteStationIds) }
+        displayedRouteBrandStations = stations
+        if (stations.isEmpty()) {
             routeBrandListContainer.addView(
                 textView("Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden.", 16f)
             )
@@ -593,11 +610,11 @@ class MainActivity : Activity() {
         }
         routeBrandListContainer.addView(
             textView(
-                "Jet-/Lidl-Lader entlang der Route (max. 100; Tippen für Alternativenauswahl, keine Navigation):",
+                "Jet-/Lidl-Lader entlang der Route (max. 100; Tippen für Details und Alternativenauswahl):",
                 16f
             )
         )
-        result.stations.forEachIndexed { index, station ->
+        stations.forEachIndexed { index, station ->
             val techText = when {
                 station.isCCS -> station.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
                 station.hasType2 -> "AC/public"
@@ -606,20 +623,190 @@ class MainActivity : Activity() {
             val stationText = SpannableString(
                 "${index + 1}. ${station.name}${brandBadges(station)} | $techText\n" +
                     "Route-km: ${station.routePositionKm.toInt()} | Umweg: ${station.detourFromRouteKm.toInt()} km | ${paymentInfo(station)}\n" +
-                    "Als Alternative für geplanten Stopp wählen"
+                    "Details und Alternativenauswahl öffnen"
             )
             styleBrandBadge(stationText, "[JET]", Color.rgb(0, 91, 171), Color.WHITE)
             styleBrandBadge(stationText, "[LIDL]", Color.rgb(255, 221, 0), Color.rgb(0, 70, 140))
             val stationButton = button(stationText) {
-                showRouteBrandAlternativeDialog(index)
+                showStationDetails(station, allowAlternative = true)
             }
             stationButton.isAllCaps = false
             routeBrandListContainer.addView(stationButton)
         }
     }
 
-    private fun showRouteBrandAlternativeDialog(stationIndex: Int) {
-        val station = routeBrandStationResult?.stations?.getOrNull(stationIndex) ?: return
+    private val favoriteStationIds: Set<String>
+        get() = favoriteStations.mapTo(mutableSetOf()) { it.id }
+
+    private fun isFavorite(station: PlannedChargingStop): Boolean {
+        return favoriteStations.any { it.id == station.id }
+    }
+
+    private fun showStationDetails(station: PlannedChargingStop, allowAlternative: Boolean) {
+        val details = buildString {
+            append("Stecker: ${station.connectorDescription()}\n")
+            append("Leistung: ${station.powerDescription()}\n")
+            append("${station.accessDescription()}\n")
+            append("${station.operatorDescription()}\n")
+            append("Zahlung:\n${station.paymentDetails()}\n")
+            if (station.routePositionKm > 0.0) {
+                append("Route-km: ${station.routePositionKm.toInt()} | Umweg: ${station.detourFromRouteKm.toInt()} km\n")
+            }
+            append(station.dataQualityNote())
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(station.name)
+            .setMessage(details)
+            .setNegativeButton("Schließen", null)
+            .setNeutralButton(if (isFavorite(station)) "Aus Favoriten entfernen" else "Zu Favoriten hinzufügen") { _, _ ->
+                toggleFavorite(station)
+            }
+        if (allowAlternative) {
+            builder.setPositiveButton("Als Alternative wählen") { _, _ ->
+                showRouteBrandAlternativeDialog(station)
+            }
+        }
+        builder.show()
+    }
+
+    private fun toggleFavorite(station: PlannedChargingStop) {
+        val wasFavorite = isFavorite(station)
+        favoriteStations = if (wasFavorite) {
+            favoriteStations.filterNot { it.id == station.id }
+        } else {
+            favoriteStations + station.copy(
+                alternative = null,
+                routePositionKm = 0.0,
+                detourFromRouteKm = 0.0,
+                legDistanceKm = 0.0,
+                rangeAtLegStartKm = 0.0,
+                rangeAfterLegKm = 0.0,
+                isDestinationStop = false
+            )
+        }
+        favoriteStationStore.save(favoriteStations)
+        statusText.text = if (wasFavorite) {
+            "Favorit entfernt: ${station.name}"
+        } else {
+            "Favorit gespeichert: ${station.name}"
+        }
+        if (stationFilters.favoritesOnly) applyStationFilters()
+    }
+
+    private fun showFavoritesDialog() {
+        if (favoriteStations.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Favoriten")
+                .setMessage("Noch keine Ladestationen als Favoriten gespeichert.")
+                .setPositiveButton("Schließen", null)
+                .show()
+            return
+        }
+        val options = favoriteStations.map { station ->
+            "${station.name}${brandBadges(station)}" as CharSequence
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Favoriten (${favoriteStations.size})")
+            .setItems(options) { _, which ->
+                showStationDetails(favoriteStations[which], allowAlternative = false)
+            }
+            .setNegativeButton("Schließen", null)
+            .show()
+    }
+
+    private fun showStationFilterDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 16)
+        }
+        val paymentChecks = mutableMapOf<String, CheckBox>()
+        val connectorChecks = mutableMapOf<String, CheckBox>()
+
+        fun addCheckBox(
+            label: String,
+            value: String,
+            selectedValues: Set<String>,
+            target: MutableMap<String, CheckBox>
+        ) {
+            val checkBox = CheckBox(this).apply {
+                text = label
+                isChecked = value in selectedValues
+            }
+            target[value] = checkBox
+            container.addView(checkBox)
+        }
+
+        container.addView(textView("Zahlungsarten (mehrfach möglich)", 18f))
+        STATION_PAYMENT_OPTIONS.forEach { (label, value) ->
+            addCheckBox(label, value, stationFilters.paymentMethods, paymentChecks)
+        }
+        container.addView(textView("Stecker (mehrfach möglich)", 18f))
+        STATION_CONNECTOR_OPTIONS.forEach { (label, value) ->
+            addCheckBox(label, value, stationFilters.connectors, connectorChecks)
+        }
+        val minPowerInput = EditText(this).apply {
+            hint = "Mindestleistung in kW"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(stationFilters.minPowerKW?.let { String.format(Locale.GERMAN, "%.1f", it) }.orEmpty())
+        }
+        container.addView(minPowerInput)
+        val operatorInput = EditText(this).apply {
+            hint = "Betreiber oder Stationsname"
+            setText(stationFilters.operatorQuery)
+        }
+        container.addView(operatorInput)
+        val favoritesCheck = CheckBox(this).apply {
+            text = "Nur Favoriten"
+            isChecked = stationFilters.favoritesOnly
+        }
+        container.addView(favoritesCheck)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Stationsfilter")
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton("Filtern", null)
+            .setNegativeButton("Abbrechen", null)
+            .setNeutralButton("Zurücksetzen", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val rawMinPower = minPowerInput.text.toString().trim()
+                val minPower = rawMinPower.replace(',', '.').toDoubleOrNull()
+                if (rawMinPower.isNotEmpty() && (minPower == null || minPower < 0.0)) {
+                    minPowerInput.error = "Bitte eine gültige nicht negative Zahl eingeben"
+                    return@setOnClickListener
+                }
+                stationFilters = StationFilters(
+                    paymentMethods = paymentChecks.filterValues { it.isChecked }.keys,
+                    connectors = connectorChecks.filterValues { it.isChecked }.keys,
+                    minPowerKW = minPower,
+                    operatorQuery = operatorInput.text.toString().trim(),
+                    favoritesOnly = favoritesCheck.isChecked
+                )
+                dialog.dismiss()
+                applyStationFilters()
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                stationFilters = StationFilters()
+                dialog.dismiss()
+                applyStationFilters()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun applyStationFilters() {
+        val result = routeBrandStationResult
+        if (result == null) {
+            statusText.text = "Filter für die nächste Stationssuche gespeichert"
+            return
+        }
+        renderRouteBrandStationList(result)
+        routeMapView.updateRoute(result.routeCoordinates, displayedRouteBrandStations)
+        statusText.text = "${displayedRouteBrandStations.size} von ${result.stations.size} Stationen angezeigt"
+    }
+
+    private fun showRouteBrandAlternativeDialog(station: PlannedChargingStop) {
         if (plannedStops.isEmpty()) {
             statusText.text = "Bitte zuerst Ladestopps planen"
             return
@@ -690,6 +877,9 @@ class MainActivity : Activity() {
     private fun renderAlternativeButtons() {
         alternativesContainer.removeAllViews()
         plannedStops.forEachIndexed { index, stop ->
+            alternativesContainer.addView(button("Details zu Stopp ${index + 1}") {
+                showStationDetails(stop, allowAlternative = false)
+            })
             if (stop.alternative != null) {
                 alternativesContainer.addView(button("Alternative zu Stopp ${index + 1} wechseln") {
                     selectAlternative(index)
@@ -830,11 +1020,19 @@ class MainActivity : Activity() {
     }
 
     private fun paymentInfo(stop: PlannedChargingStop): String {
-        if (stop.isLidl && !stop.hasCardTerminal) return "Lidl: App oder Kartenterminal vor Ort prüfen"
         val parts = mutableListOf<String>()
         if (stop.paymentEC) parts += "EC"
         if (stop.paymentCreditCard) parts += "Kreditkarte"
+        if (stop.paymentDebitCard) parts += "Debitkarte"
         if (stop.paymentContactless) parts += "kontaktlos"
+        if (stop.paymentQR) parts += "QR-Code"
+        if (stop.paymentApplePay) parts += "Apple Pay"
+        if (stop.paymentGooglePay) parts += "Google Pay"
+        if (stop.paymentPayPal) parts += "PayPal"
+        if (stop.paymentCash) parts += "Bar"
+        if (stop.paymentSMS) parts += "SMS"
+        if (stop.paymentRFID) parts += "RFID"
+        if (stop.isLidl && parts.isEmpty()) return "Lidl: App oder Kartenterminal vor Ort prüfen"
         if (stop.isJet && parts.isEmpty()) return "Jet: Kartenterminal vorausgesetzt"
         if (parts.isEmpty()) {
             return when {

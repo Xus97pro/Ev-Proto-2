@@ -69,10 +69,21 @@ data class PlannedChargingStop(
     val paymentCreditCard: Boolean = false,
     val paymentContactless: Boolean = false,
     val alternative: PlannedChargingStop? = null,
-    val isDestinationStop: Boolean = false
+    val isDestinationStop: Boolean = false,
+    val operator: String = "",
+    val brand: String = "",
+    val access: String? = null,
+    val paymentDebitCard: Boolean = false,
+    val paymentQR: Boolean = false,
+    val paymentApplePay: Boolean = false,
+    val paymentGooglePay: Boolean = false,
+    val paymentPayPal: Boolean = false,
+    val paymentCash: Boolean = false,
+    val paymentSMS: Boolean = false,
+    val paymentRFID: Boolean = false
 ) {
     val hasCardTerminal: Boolean
-        get() = paymentEC || paymentCreditCard || paymentContactless
+        get() = paymentEC || paymentCreditCard || paymentDebitCard || paymentContactless
 
     val isGuaranteedCardPaymentProvider: Boolean
         get() = when (paymentProvider) {
@@ -681,11 +692,17 @@ class ChargingPlanner {
                 val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
                     listOf(operator, brand, name, displayName).joinToString(" ")
                 )
-                val paymentEC = parseYes(extras?.optString("payment:ec")) ||
-                    parseYes(extras?.optString("payment:girocard"))
-                val paymentCreditCard = parseYes(extras?.optString("payment:credit_card")) ||
-                    parseYes(extras?.optString("payment:credit_cards"))
-                val paymentContactless = parseYes(extras?.optString("payment:contactless"))
+                val paymentEC = parseYesAny(extras, "payment:ec", "payment:girocard")
+                val paymentCreditCard = parseYesAny(extras, "payment:credit_card", "payment:credit_cards")
+                val paymentDebitCard = parseYesAny(extras, "payment:debit_card", "payment:debit_cards")
+                val paymentContactless = parseYesAny(extras, "payment:contactless")
+                val paymentQR = parseYesAny(extras, "payment:qr", "payment:qr_code")
+                val paymentApplePay = parseYesAny(extras, "payment:apple_pay", "payment:applepay")
+                val paymentGooglePay = parseYesAny(extras, "payment:google_pay", "payment:googlepay")
+                val paymentPayPal = parseYesAny(extras, "payment:paypal")
+                val paymentCash = parseYesAny(extras, "payment:cash")
+                val paymentSMS = parseYesAny(extras, "payment:sms")
+                val paymentRFID = parseYesAny(extras, "payment:rfid")
                 PlannedChargingStop(
                     id = "$latitude,$longitude",
                     name = name,
@@ -705,7 +722,18 @@ class ChargingPlanner {
                     pricePriority = pricePriority,
                     paymentEC = paymentEC,
                     paymentCreditCard = paymentCreditCard,
-                    paymentContactless = paymentContactless
+                    paymentContactless = paymentContactless,
+                    operator = operator,
+                    brand = brand,
+                    access = access,
+                    paymentDebitCard = paymentDebitCard,
+                    paymentQR = paymentQR,
+                    paymentApplePay = paymentApplePay,
+                    paymentGooglePay = paymentGooglePay,
+                    paymentPayPal = paymentPayPal,
+                    paymentCash = paymentCash,
+                    paymentSMS = paymentSMS,
+                    paymentRFID = paymentRFID
                 )
             }
             stations.sortedBy { distanceKm(it.location, center) }.take(200)
@@ -738,11 +766,17 @@ class ChargingPlanner {
         val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
             listOf(operator, brand, name).joinToString(" ")
         )
-        val paymentEC = parseYes(tags.optString("payment:ec")) ||
-            parseYes(tags.optString("payment:girocard"))
-        val paymentCreditCard = parseYes(tags.optString("payment:credit_card")) ||
-            parseYes(tags.optString("payment:credit_cards"))
-        val paymentContactless = parseYes(tags.optString("payment:contactless"))
+        val paymentEC = parseYesAny(tags, "payment:ec", "payment:girocard")
+        val paymentCreditCard = parseYesAny(tags, "payment:credit_card", "payment:credit_cards")
+        val paymentDebitCard = parseYesAny(tags, "payment:debit_card", "payment:debit_cards")
+        val paymentContactless = parseYesAny(tags, "payment:contactless")
+        val paymentQR = parseYesAny(tags, "payment:qr", "payment:qr_code")
+        val paymentApplePay = parseYesAny(tags, "payment:apple_pay", "payment:applepay")
+        val paymentGooglePay = parseYesAny(tags, "payment:google_pay", "payment:googlepay")
+        val paymentPayPal = parseYesAny(tags, "payment:paypal")
+        val paymentCash = parseYesAny(tags, "payment:cash")
+        val paymentSMS = parseYesAny(tags, "payment:sms")
+        val paymentRFID = parseYesAny(tags, "payment:rfid")
         return PlannedChargingStop(
             id = "$latitude,$longitude",
             name = name,
@@ -762,7 +796,18 @@ class ChargingPlanner {
             pricePriority = pricePriority,
             paymentEC = paymentEC,
             paymentCreditCard = paymentCreditCard,
-            paymentContactless = paymentContactless
+            paymentContactless = paymentContactless,
+            operator = operator,
+            brand = brand,
+            access = access,
+            paymentDebitCard = paymentDebitCard,
+            paymentQR = paymentQR,
+            paymentApplePay = paymentApplePay,
+            paymentGooglePay = paymentGooglePay,
+            paymentPayPal = paymentPayPal,
+            paymentCash = paymentCash,
+            paymentSMS = paymentSMS,
+            paymentRFID = paymentRFID
         )
     }
 
@@ -829,6 +874,10 @@ class ChargingPlanner {
 
     private fun parseYes(value: String?): Boolean {
         return value != null && value.lowercase() in listOf("yes", "1", "true")
+    }
+
+    private fun parseYesAny(tags: JSONObject?, vararg keys: String): Boolean {
+        return tags != null && keys.any { parseYes(tags.optString(it)) }
     }
 
     private fun parsePower(value: String?): Double? {
