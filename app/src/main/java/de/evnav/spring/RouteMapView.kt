@@ -151,7 +151,7 @@ class RouteMapView(context: Context) : View(context) {
         canvas.drawText("JET = blau | LIDL = gelb", sidePadding, height - dp(7), labelPaint)
     }
 
-    private fun dp(value: Float): Float = value * resources.displayMetrics.density
+    private fun dp(value: Number): Float = value.toFloat() * resources.displayMetrics.density
 
     private data class ScreenPoint(val x: Float, val y: Float)
 }
