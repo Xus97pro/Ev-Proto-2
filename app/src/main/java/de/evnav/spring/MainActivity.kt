@@ -12,6 +12,8 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -21,12 +23,25 @@ import android.widget.TextView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONException
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
+
+data class DestinationSuggestion(
+    val title: String,
+    val fullName: String,
+    val location: GeoPoint
+)
 
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -44,7 +59,11 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var stopText: TextView
     private lateinit var alternativesContainer: LinearLayout
+    private lateinit var suggestionsContainer: LinearLayout
     private lateinit var openStopRouteButton: Button
+
+    private var suggestionSearchJob: Job? = null
+    private var suppressSuggestionSearch = false
 
     private var plannedStops: List<PlannedChargingStop> = emptyList()
     private var plannedRouteDistanceKm: Double = 0.0
@@ -83,7 +102,18 @@ class MainActivity : Activity() {
             hint = "Ziel-Adresse oder Ort"
             setPadding(0, 16, 0, 16)
         }
+        destinationInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                scheduleDestinationSuggestions(s?.toString().orEmpty())
+            }
+        })
         content.addView(destinationInput)
+        suggestionsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(suggestionsContainer)
         content.addView(button("Ziel für EV-Planung setzen") {
             setDestinationFromInput()
         })
@@ -193,6 +223,90 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun scheduleDestinationSuggestions(query: String) {
+        suggestionSearchJob?.cancel()
+        suggestionsContainer.removeAllViews()
+        if (suppressSuggestionSearch) {
+            suppressSuggestionSearch = false
+            return
+        }
+        val trimmed = query.trim()
+        if (trimmed.length < 3) return
+        suggestionSearchJob = uiScope.launch {
+            delay(400)
+            val suggestions = withContext(Dispatchers.IO) { searchDestinationSuggestions(trimmed) }
+            showDestinationSuggestions(suggestions)
+        }
+    }
+
+    private fun showDestinationSuggestions(suggestions: List<DestinationSuggestion>) {
+        suggestionsContainer.removeAllViews()
+        suggestions.forEach { suggestion ->
+            suggestionsContainer.addView(button(suggestion.title) {
+                selectDestinationSuggestion(suggestion)
+            })
+        }
+    }
+
+    private fun selectDestinationSuggestion(suggestion: DestinationSuggestion) {
+        suggestionSearchJob?.cancel()
+        suppressSuggestionSearch = true
+        destinationInput.setText(suggestion.fullName)
+        applyDestinationLocation(suggestion.location)
+    }
+
+    private fun applyDestinationLocation(point: GeoPoint) {
+        destinationLocation = point
+        plannedStops = emptyList()
+        alternativesContainer.removeAllViews()
+        openStopRouteButton.isEnabled = false
+        suggestionsContainer.removeAllViews()
+        stopText.text = "Noch keine Ladestopps geplant"
+        updateDistanceAndRange()
+        statusText.text = if (remainingDistanceKm == null) {
+            "Ziel gesetzt. GPS wird für die Distanz gesucht …"
+        } else {
+            "Ziel gesetzt. Navigation kann gestartet werden."
+        }
+    }
+
+    private fun searchDestinationSuggestions(query: String): List<DestinationSuggestion> {
+        val parameters = listOf(
+            "q" to query,
+            "format" to "jsonv2",
+            "limit" to "5",
+            "addressdetails" to "1",
+            "accept-language" to "de"
+        ).joinToString("&") { (key, value) ->
+            "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+        }
+        val connection = URL("https://nominatim.openstreetmap.org/search?$parameters").openConnection() as HttpURLConnection
+        return try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 10000
+            connection.readTimeout = 10000
+            connection.setRequestProperty("User-Agent", "EVNavPrototype/1.0")
+            connection.setRequestProperty("Accept", "application/json")
+            val response = connection.inputStream.bufferedReader().use { it.readText() }
+            val array = JSONArray(response)
+            (0 until array.length()).mapNotNull { index ->
+                val element = array.getJSONObject(index)
+                val fullName = element.optString("display_name")
+                if (fullName.isBlank()) return@mapNotNull null
+                val latitude = element.optString("lat").toDoubleOrNull() ?: return@mapNotNull null
+                val longitude = element.optString("lon").toDoubleOrNull() ?: return@mapNotNull null
+                val title = fullName.substringBefore(',').ifEmpty { fullName }
+                DestinationSuggestion(title, fullName, GeoPoint(latitude, longitude))
+            }
+        } catch (e: IOException) {
+            emptyList()
+        } catch (e: JSONException) {
+            emptyList()
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     private fun setDestinationFromInput() {
         val query = destinationInput.text.toString().trim()
         if (query.isEmpty()) {
@@ -201,21 +315,13 @@ class MainActivity : Activity() {
         }
         statusText.text = "Ziel wird gesucht …"
         uiScope.launch {
-            val point = withContext(Dispatchers.IO) { geocode(query) }
+            val point = withContext(Dispatchers.IO) {
+                searchDestinationSuggestions(query).firstOrNull()?.location ?: geocode(query)
+            }
             if (point == null) {
                 statusText.text = "Ziel konnte nicht gefunden werden"
             } else {
-                destinationLocation = point
-                plannedStops = emptyList()
-                alternativesContainer.removeAllViews()
-                openStopRouteButton.isEnabled = false
-                stopText.text = "Noch keine Ladestopps geplant"
-                updateDistanceAndRange()
-                statusText.text = if (remainingDistanceKm == null) {
-                    "Ziel gesetzt. GPS wird für die Distanz gesucht …"
-                } else {
-                    "Ziel gesetzt. Navigation kann gestartet werden."
-                }
+                applyDestinationLocation(point)
             }
         }
     }
