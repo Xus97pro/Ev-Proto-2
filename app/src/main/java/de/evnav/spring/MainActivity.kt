@@ -550,13 +550,29 @@ class MainActivity : Activity() {
         if (!hasLocationPermission()) return
         try {
             locationManager.removeUpdates(locationListener)
-            val useGps = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) &&
+            for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+                runCatching { locationManager.getLastKnownLocation(provider) }
+                    .getOrNull()
+                    ?.let { locationListener.onLocationChanged(it) }
+            }
+            var requested = false
+            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) &&
                 checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            val provider = if (useGps) LocationManager.GPS_PROVIDER else LocationManager.NETWORK_PROVIDER
-            locationManager.getLastKnownLocation(provider)?.let { locationListener.onLocationChanged(it) }
-            locationManager.requestLocationUpdates(provider, 5000L, 10f, locationListener)
+            ) {
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5000L, 10f, locationListener)
+                requested = true
+            }
+            if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 10f, locationListener)
+                requested = true
+            }
+            if (!requested) {
+                gpsText.text = "Kein Standortprovider verfügbar – GPS und Netzwerk prüfen"
+            }
         } catch (e: SecurityException) {
             gpsText.text = "Standortzugriff nicht verfügbar"
+        } catch (e: IllegalArgumentException) {
+            gpsText.text = "Standortprovider nicht verfügbar"
         }
     }
 
