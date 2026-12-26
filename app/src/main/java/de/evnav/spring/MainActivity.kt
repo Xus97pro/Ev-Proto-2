@@ -525,6 +525,7 @@ class MainActivity : Activity() {
     }
 
     private fun paymentInfo(stop: PlannedChargingStop): String {
+        if (stop.isLidl && !stop.hasCardTerminal) return "Lidl: App oder Kartenterminal vor Ort prüfen"
         val parts = mutableListOf<String>()
         if (stop.paymentEC) parts += "EC"
         if (stop.paymentCreditCard) parts += "Kreditkarte"

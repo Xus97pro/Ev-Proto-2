@@ -33,12 +33,16 @@ data class PlannedChargingStop(
     val isPublic: Boolean = true,
     val hasChaDeMo: Boolean = false,
     val hasType2: Boolean = false,
+    val isLidl: Boolean = false,
     val pricePriority: Boolean = false,
     val paymentEC: Boolean = false,
     val paymentCreditCard: Boolean = false,
     val paymentContactless: Boolean = false,
     val alternative: PlannedChargingStop? = null
-)
+) {
+    val hasCardTerminal: Boolean
+        get() = paymentEC || paymentCreditCard || paymentContactless
+}
 
 data class ChargingPlan(
     val stops: List<PlannedChargingStop>,
@@ -77,7 +81,7 @@ class ChargingPlanner {
         val best = candidates.minByOrNull { planQuality(it) }
         if (best != null) return best
         if (initialPlan != null) return initialPlan
-        throw ChargingPlanningException("Keine geeignete Ladestoppplanung gefunden.")
+        throw ChargingPlanningException("Keine geeignete Ladestoppplanung mit Kartenterminal gefunden (Ausnahme: Lidl).")
     }
 
     private suspend fun findChargingPlanInternal(
@@ -451,6 +455,7 @@ class ChargingPlanner {
                 val hasType2 = extras?.has("socket:type2") == true
                 val operator = extras?.optString("operator").orEmpty()
                 val brand = extras?.optString("brand").orEmpty()
+                val isLidl = listOf(operator, brand, name, displayName).any { it.contains("lidl", ignoreCase = true) }
                 val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
                     listOf(operator, brand, name, displayName).joinToString(" ")
                 )
@@ -472,6 +477,7 @@ class ChargingPlanner {
                     isPublic = isPublic,
                     hasChaDeMo = hasChaDeMo,
                     hasType2 = hasType2,
+                    isLidl = isLidl,
                     pricePriority = pricePriority,
                     paymentEC = paymentEC,
                     paymentCreditCard = paymentCreditCard,
@@ -502,6 +508,7 @@ class ChargingPlanner {
         val hasType2 = tags.has("socket:type2")
         val operator = tags.optString("operator")
         val brand = tags.optString("brand")
+        val isLidl = listOf(operator, brand, name).any { it.contains("lidl", ignoreCase = true) }
         val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
             listOf(operator, brand, name).joinToString(" ")
         )
@@ -523,6 +530,7 @@ class ChargingPlanner {
             isPublic = isPublic,
             hasChaDeMo = hasChaDeMo,
             hasType2 = hasType2,
+            isLidl = isLidl,
             pricePriority = pricePriority,
             paymentEC = paymentEC,
             paymentCreditCard = paymentCreditCard,
@@ -602,13 +610,15 @@ class ChargingPlanner {
     }
 
     private fun selectPool(candidates: List<PlannedChargingStop>): List<PlannedChargingStop> {
-        val fast = candidates.filter { isFastDC(it) }
+        val paymentCompatible = candidates.filter { it.hasCardTerminal || it.isLidl }
+        if (paymentCompatible.isEmpty()) return emptyList()
+        val fast = paymentCompatible.filter { isFastDC(it) }
         if (fast.isNotEmpty()) return fast
-        val unknownDC = candidates.filter { it.isCCS && it.dcPowerKW == null }
+        val unknownDC = paymentCompatible.filter { it.isCCS && it.dcPowerKW == null }
         if (unknownDC.isNotEmpty()) return unknownDC
-        val unknownConnector = candidates.filter { isConnectorUnknown(it) }
+        val unknownConnector = paymentCompatible.filter { isConnectorUnknown(it) }
         if (unknownConnector.isNotEmpty()) return unknownConnector
-        return candidates.filter { isExplicitAC(it) }
+        return paymentCompatible.filter { isExplicitAC(it) }
     }
 
     private fun candidateScore(station: PlannedChargingStop, targetKm: Double): Double {
