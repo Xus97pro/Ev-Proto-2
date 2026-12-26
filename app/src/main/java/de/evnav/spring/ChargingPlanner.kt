@@ -121,7 +121,7 @@ class ChargingPlanner {
         correctionFactor: Double,
         includeDestinationStop: Boolean = false
     ): ChargingPlan? {
-        val plan = findChargingPlanBase(start, destination, socPercent, correctionFactor)
+        val plan = findChargingPlanBase(start, destination, socPercent, correctionFactor) ?: return null
         return if (includeDestinationStop) {
             addDestinationProximateStop(plan, start, destination, socPercent, correctionFactor)
         } else {
