@@ -129,6 +129,57 @@ class ChargingPlanner {
         }
     }
 
+    suspend fun findBrandStationsAlongRoute(
+        start: GeoPoint,
+        destination: GeoPoint
+    ): List<PlannedChargingStop> = withContext(Dispatchers.IO) {
+        val route = fetchRouteCached(start, destination)
+            ?: throw ChargingPlanningException("Route konnte nicht berechnet werden. Bitte später erneut versuchen.")
+        if (route.distanceKm <= 0.0 || route.coordinates.size < 2) {
+            throw ChargingPlanningException("Route ist ungültig.")
+        }
+        val searchDistances = mutableListOf<Double>()
+        var searchDistance = 0.0
+        while (searchDistance < route.distanceKm) {
+            searchDistances += searchDistance
+            searchDistance += ROUTE_LIST_STEP_KM
+        }
+        searchDistances += route.distanceKm
+        val distinctSearchDistances = searchDistances.distinct()
+        val stationsById = mutableMapOf<String, PlannedChargingStop>()
+        var failedSearches = 0
+        for (distance in distinctSearchDistances) {
+            val center = pointAtDistance(route.coordinates, distance)
+            val stations = try {
+                searchChargingStationsAround(center, ROUTE_LIST_RADIUS_KM)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failedSearches += 1
+                emptyList()
+            }
+            stations.forEach { station -> stationsById[station.id] = station }
+        }
+        if (failedSearches == distinctSearchDistances.size) {
+            throw ChargingPlanningException("Ladestationssuche derzeit nicht erreichbar. Bitte später erneut versuchen.")
+        }
+        stationsById.values
+            .filter { it.isJet || it.isLidl }
+            .map { station ->
+                val projection = projectOnRoute(station.location, route.coordinates)
+                station.copy(
+                    routePositionKm = projection.first,
+                    detourFromRouteKm = projection.second
+                )
+            }
+            .filter {
+                it.detourFromRouteKm <= ROUTE_LIST_MAX_DETOUR_KM &&
+                    it.routePositionKm in 0.0..route.distanceKm
+            }
+            .sortedBy { it.routePositionKm }
+            .take(ROUTE_LIST_MAX_RESULTS)
+    }
+
     private suspend fun findChargingPlanBase(
         start: GeoPoint,
         destination: GeoPoint,
@@ -805,6 +856,10 @@ class ChargingPlanner {
         const val SEARCH_RADIUS_KM = 30.0
         const val LARGE_SEARCH_RADIUS_KM = 60.0
         const val DESTINATION_STOP_RADIUS_KM = 15.0
+        const val ROUTE_LIST_STEP_KM = 50.0
+        const val ROUTE_LIST_RADIUS_KM = 30.0
+        const val ROUTE_LIST_MAX_DETOUR_KM = 15.0
+        const val ROUTE_LIST_MAX_RESULTS = 100
         const val REQUEST_DELAY_MS = 1100L
         const val DETOUR_WEIGHT = 20.0
     }

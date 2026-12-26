@@ -64,6 +64,7 @@ class MainActivity : Activity() {
     private lateinit var correctionText: TextView
     private lateinit var statusText: TextView
     private lateinit var stopText: TextView
+    private lateinit var routeBrandListText: TextView
     private lateinit var alternativesContainer: LinearLayout
     private lateinit var suggestionsContainer: LinearLayout
     private lateinit var openStopRouteButton: Button
@@ -195,6 +196,11 @@ class MainActivity : Activity() {
         }
         openStopRouteButton.isEnabled = false
         content.addView(openStopRouteButton)
+        content.addView(button("Jet-/Lidl-Lader entlang Route auflisten") {
+            listRouteBrandStations()
+        })
+        routeBrandListText = textView("", 16f)
+        content.addView(routeBrandListText)
 
         setContentView(ScrollView(this).apply {
             addView(content)
@@ -277,6 +283,7 @@ class MainActivity : Activity() {
         openStopRouteButton.isEnabled = false
         suggestionsContainer.removeAllViews()
         stopText.text = "Noch keine Ladestopps geplant"
+        routeBrandListText.text = ""
         updateDistanceAndRange()
         statusText.text = if (remainingDistanceKm == null) {
             "Ziel gesetzt. GPS wird für die Distanz gesucht …"
@@ -482,6 +489,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun listRouteBrandStations() {
+        val location = currentLocation
+        val destination = destinationLocation
+        if (location == null || destination == null) {
+            statusText.text = "GPS und Ziel für die Routenliste nötig"
+            return
+        }
+        statusText.text = "Jet-/Lidl-Lader entlang der Route werden gesucht …"
+        routeBrandListText.text = "Suche läuft …"
+        uiScope.launch {
+            try {
+                val stations = chargingPlanner.findBrandStationsAlongRoute(
+                    GeoPoint(location.latitude, location.longitude),
+                    destination
+                )
+                routeBrandListText.text = buildRouteBrandStationList(stations)
+                statusText.text = if (stations.isEmpty()) {
+                    "Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden"
+                } else {
+                    "${stations.size} Jet-/Lidl-Lader entlang der Route gefunden – nur Information, keine Navigation"
+                }
+            } catch (e: ChargingPlanningException) {
+                routeBrandListText.text = e.message ?: "Routenliste nicht möglich"
+                statusText.text = "Routenliste nicht möglich"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                routeBrandListText.text = e.message ?: "Bitte Netzwerk, GPS und Ziel prüfen"
+                statusText.text = "Routenliste nicht möglich"
+            }
+        }
+    }
+
     private fun renderPlannedStops() {
         val stopLines = buildStopLines(plannedStops, plannedRouteDistanceKm)
         val styledText = SpannableString(
@@ -523,6 +563,28 @@ class MainActivity : Activity() {
                 "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
                 "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
         }.joinToString("\n")
+    }
+
+    private fun buildRouteBrandStationList(stations: List<PlannedChargingStop>): SpannableString {
+        if (stations.isEmpty()) {
+            return SpannableString("Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden.")
+        }
+        val lines = stations.mapIndexed { index, station ->
+            val techText = when {
+                station.isCCS -> station.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
+                station.hasType2 -> "AC/public"
+                else -> "Stecker unbekannt, bitte prüfen"
+            }
+            "${index + 1}. ${station.name}${brandBadges(station)} | $techText\n" +
+                "Route-km: ${station.routePositionKm.toInt()} | Umweg: ${station.detourFromRouteKm.toInt()} km | ${paymentInfo(station)}"
+        }
+        val styledText = SpannableString(
+            "Jet-/Lidl-Lader entlang der Route (max. 100, nur Information, keine Navigation):\n\n" +
+                lines.joinToString("\n\n")
+        )
+        styleBrandBadge(styledText, "[JET]", Color.rgb(0, 91, 171), Color.WHITE)
+        styleBrandBadge(styledText, "[LIDL]", Color.rgb(255, 221, 0), Color.rgb(0, 70, 140))
+        return styledText
     }
 
     private fun brandBadges(stop: PlannedChargingStop): String = buildString {
