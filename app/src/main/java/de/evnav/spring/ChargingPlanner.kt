@@ -124,8 +124,8 @@ private data class RouteGeometry(
     val coordinates: List<GeoPoint>
 )
 
-class ChargingPlanner {
-    private val rangeCalculator = RangeCalculator(VehicleConfig())
+class ChargingPlanner(private val vehicleConfig: VehicleConfig = VehicleConfig()) {
+    private val rangeCalculator = RangeCalculator(vehicleConfig)
     private var requestCount = 0
     private val stationCache = mutableMapOf<String, List<PlannedChargingStop>>()
     private var routeCacheKey: String? = null

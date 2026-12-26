@@ -298,18 +298,8 @@ class EVNavCarAppService : CarAppService() {
 }
 
 class EVNavSession : Session() {
-    // Platzhalter-Implementierung bis zur Anbindung von HERE/Google SDK
-    private val dummyApi = object : ChargingApiService {
-        override suspend fun searchStationsAlongRoute(
-            location: GeoPoint,
-            maxDetourMinutes: Int
-        ): List<ChargingStation> = emptyList()
-    }
-
-    private val navManager = NavigationManager(chargingApi = dummyApi)
-
     override fun onCreateScreen(intent: Intent): Screen {
-        return EVNavigationScreen(carContext, navManager)
+        return CarRouteScreen(carContext, SavedRouteStore(carContext), VehicleProfileStore(carContext))
     }
 }
 

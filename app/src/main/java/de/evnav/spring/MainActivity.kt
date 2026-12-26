@@ -52,16 +52,19 @@ data class DestinationSuggestion(
 
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val vehicleConfig = VehicleConfig()
-    private val rangeCalculator = RangeCalculator(vehicleConfig)
-    private val chargingPlanner = ChargingPlanner()
+    private var vehicleConfig = VehicleConfig()
+    private var rangeCalculator = RangeCalculator(vehicleConfig)
+    private var chargingPlanner = ChargingPlanner()
     private val favoriteStationStore by lazy { FavoriteStationStore(this) }
+    private val vehicleProfileStore by lazy { VehicleProfileStore(this) }
+    private val savedRouteStore by lazy { SavedRouteStore(this) }
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
 
     private lateinit var destinationInput: EditText
     private lateinit var gpsText: TextView
     private lateinit var distanceText: TextView
     private lateinit var batteryText: TextView
+    private lateinit var batterySeekBar: SeekBar
     private lateinit var rangeText: TextView
     private lateinit var correctionText: TextView
     private lateinit var statusText: TextView
@@ -71,6 +74,7 @@ class MainActivity : Activity() {
     private lateinit var alternativesContainer: LinearLayout
     private lateinit var suggestionsContainer: LinearLayout
     private lateinit var openStopRouteButton: Button
+    private lateinit var destinationStopCheckBox: CheckBox
 
     private var suggestionSearchJob: Job? = null
     private var suppressSuggestionSearch = false
@@ -80,6 +84,9 @@ class MainActivity : Activity() {
     private var displayedRouteBrandStations: List<PlannedChargingStop> = emptyList()
     private var favoriteStations: List<PlannedChargingStop> = emptyList()
     private var stationFilters = StationFilters()
+    private var vehicleProfiles: List<VehicleProfile> = emptyList()
+    private var activeVehicleProfileId: String? = null
+    private var savedRoutes: List<SavedRoute> = emptyList()
     private var plannedRouteDistanceKm: Double = 0.0
     private var currentLocation: Location? = null
     private var destinationLocation: GeoPoint? = null
@@ -104,6 +111,29 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         favoriteStations = favoriteStationStore.load()
+        vehicleProfiles = vehicleProfileStore.load()
+        if (vehicleProfiles.isEmpty()) {
+            val defaults = VehicleConfig()
+            vehicleProfiles = listOf(
+                VehicleProfile(
+                    id = "default-dacia-spring",
+                    name = "Dacia Spring",
+                    batteryCapacityKWh = defaults.batteryCapacityKWh,
+                    baseConsumptionKWh100 = defaults.baseConsumptionKWh100,
+                    safetyBufferPercent = defaults.safetyBufferPercent
+                )
+            )
+            vehicleProfileStore.save(vehicleProfiles)
+        }
+        activeVehicleProfileId = vehicleProfileStore.loadActiveId()
+            ?.takeIf { id -> vehicleProfiles.any { it.id == id } }
+            ?: vehicleProfiles.first().id
+        val activeProfile = vehicleProfiles.first { it.id == activeVehicleProfileId }
+        vehicleConfig = activeProfile.toConfig(correctionFactor)
+        rangeCalculator = RangeCalculator(vehicleConfig)
+        chargingPlanner = ChargingPlanner(vehicleConfig)
+        vehicleProfileStore.saveActiveId(activeProfile.id)
+        savedRoutes = savedRouteStore.load()
 
         val padding = (24 * resources.displayMetrics.density).toInt()
         val content = LinearLayout(this).apply {
@@ -143,7 +173,7 @@ class MainActivity : Activity() {
         content.addView(distanceText)
 
         batteryText = textView("SoC für Planung: 85 %", 20f)
-        val batterySeekBar = SeekBar(this).apply {
+        batterySeekBar = SeekBar(this).apply {
             max = 100
             progress = socPercent.toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -176,13 +206,22 @@ class MainActivity : Activity() {
             updateEvStatus()
         })
         content.addView(correctionButtons)
+        content.addView(button("Fahrzeugprofile") {
+            showVehicleProfilesDialog()
+        })
+        content.addView(button("Route speichern") {
+            showSaveRouteDialog()
+        })
+        content.addView(button("Gespeicherte Routen") {
+            showSavedRoutesDialog()
+        })
 
         rangeText = textView("", 18f)
         statusText = textView("", 18f)
         content.addView(rangeText)
         content.addView(statusText)
 
-        content.addView(CheckBox(this).apply {
+        destinationStopCheckBox = CheckBox(this).apply {
             text = "Zusatz-Ladestopp möglichst nahe am Ziel"
             isChecked = includeDestinationStop
             setOnCheckedChangeListener { _, checked ->
@@ -393,6 +432,222 @@ class MainActivity : Activity() {
         } catch (e: IllegalArgumentException) {
             null
         }
+    }
+
+    private fun applyVehicleProfile(profile: VehicleProfile) {
+        activeVehicleProfileId = profile.id
+        vehicleConfig = profile.toConfig(correctionFactor)
+        rangeCalculator = RangeCalculator(vehicleConfig)
+        chargingPlanner = ChargingPlanner(vehicleConfig)
+        vehicleProfileStore.saveActiveId(profile.id)
+        updateEvStatus()
+        statusText.text = "Fahrzeugprofil aktiv: ${profile.name}"
+    }
+
+    private fun showVehicleProfilesDialog() {
+        val options = mutableListOf<CharSequence>()
+        val actions = mutableListOf<() -> Unit>()
+        options += "Neues Profil anlegen" as CharSequence
+        actions += { showVehicleProfileEditor(null) }
+        vehicleProfiles.forEach { profile ->
+            val activeLabel = if (profile.id == activeVehicleProfileId) " (aktiv)" else ""
+            options += "Aktivieren: ${profile.name}$activeLabel" as CharSequence
+            actions += { applyVehicleProfile(profile) }
+            options += "Bearbeiten: ${profile.name}" as CharSequence
+            actions += { showVehicleProfileEditor(profile) }
+            if (vehicleProfiles.size > 1) {
+                options += "Löschen: ${profile.name}" as CharSequence
+                actions += { deleteVehicleProfile(profile.id) }
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Fahrzeugprofile")
+            .setItems(options.toTypedArray()) { _, which -> actions[which].invoke() }
+            .setNegativeButton("Schließen", null)
+            .show()
+    }
+
+    private fun showVehicleProfileEditor(profile: VehicleProfile?) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 16)
+        }
+        fun addInput(hint: String, value: String, numeric: Boolean = false): EditText {
+            return EditText(this).apply {
+                this.hint = hint
+                setText(value)
+                if (numeric) {
+                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                }
+                container.addView(this)
+            }
+        }
+        val nameInput = addInput("Name", profile?.name.orEmpty())
+        val batteryInput = addInput(
+            "Batteriekapazität in kWh",
+            profile?.batteryCapacityKWh?.let { String.format(Locale.GERMAN, "%.1f", it) }.orEmpty(),
+            numeric = true
+        )
+        val consumptionInput = addInput(
+            "Verbrauch in kWh/100 km",
+            profile?.baseConsumptionKWh100?.let { String.format(Locale.GERMAN, "%.1f", it) }.orEmpty(),
+            numeric = true
+        )
+        val bufferInput = addInput(
+            "Sicherheitspuffer in %",
+            profile?.safetyBufferPercent?.let { String.format(Locale.GERMAN, "%.1f", it) }.orEmpty(),
+            numeric = true
+        )
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (profile == null) "Neues Fahrzeugprofil" else "Fahrzeugprofil bearbeiten")
+            .setView(container)
+            .setPositiveButton("Speichern", null)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = nameInput.text.toString().trim()
+                val battery = batteryInput.text.toString().replace(',', '.').toDoubleOrNull()
+                val consumption = consumptionInput.text.toString().replace(',', '.').toDoubleOrNull()
+                val buffer = bufferInput.text.toString().replace(',', '.').toDoubleOrNull()
+                if (name.isEmpty() || battery == null || battery <= 0.0 ||
+                    consumption == null || consumption <= 0.0 || buffer == null || buffer !in 0.0..100.0
+                ) {
+                    nameInput.error = "Bitte Name und gültige Werte eingeben"
+                    return@setOnClickListener
+                }
+                val updated = VehicleProfile(
+                    id = profile?.id ?: System.currentTimeMillis().toString(),
+                    name = name,
+                    batteryCapacityKWh = battery,
+                    baseConsumptionKWh100 = consumption,
+                    safetyBufferPercent = buffer
+                )
+                vehicleProfiles = if (profile == null) {
+                    vehicleProfiles + updated
+                } else {
+                    vehicleProfiles.map { if (it.id == profile.id) updated else it }
+                }
+                vehicleProfileStore.save(vehicleProfiles)
+                if (activeVehicleProfileId == updated.id) {
+                    applyVehicleProfile(updated)
+                } else {
+                    statusText.text = "Fahrzeugprofil gespeichert: ${updated.name}"
+                }
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun deleteVehicleProfile(id: String) {
+        if (vehicleProfiles.size <= 1) {
+            statusText.text = "Mindestens ein Fahrzeugprofil muss vorhanden bleiben"
+            return
+        }
+        vehicleProfiles = vehicleProfiles.filterNot { it.id == id }
+        vehicleProfileStore.save(vehicleProfiles)
+        if (activeVehicleProfileId == id) {
+            applyVehicleProfile(vehicleProfiles.first())
+        } else {
+            statusText.text = "Fahrzeugprofil gelöscht"
+        }
+    }
+
+    private fun showSaveRouteDialog() {
+        val location = currentLocation
+        val destination = destinationLocation
+        if (location == null || destination == null) {
+            statusText.text = "GPS und Ziel für das Speichern der Route nötig"
+            return
+        }
+        val startPoint = GeoPoint(location.latitude, location.longitude)
+        val destinationPoint = destination
+        val nameInput = EditText(this).apply {
+            hint = "Name der Route"
+            setText(destinationInput.text.toString().trim().ifEmpty { "Route" })
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Route speichern")
+            .setView(nameInput)
+            .setPositiveButton("Speichern", null)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = nameInput.text.toString().trim().ifEmpty { "Route" }
+                val route = SavedRoute(
+                    id = System.currentTimeMillis().toString(),
+                    name = name,
+                    start = startPoint,
+                    destination = destinationPoint,
+                    destinationName = destinationInput.text.toString().trim().ifEmpty { "Ziel" },
+                    socPercent = socPercent,
+                    correctionFactor = correctionFactor,
+                    includeDestinationStop = includeDestinationStop,
+                    vehicleProfileId = activeVehicleProfileId,
+                    createdAt = System.currentTimeMillis()
+                )
+                savedRoutes = savedRoutes + route
+                savedRouteStore.save(savedRoutes)
+                dialog.dismiss()
+                statusText.text = "Route gespeichert: $name"
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showSavedRoutesDialog() {
+        if (savedRoutes.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Gespeicherte Routen")
+                .setMessage("Noch keine Routen gespeichert.")
+                .setPositiveButton("Schließen", null)
+                .show()
+            return
+        }
+        val options = mutableListOf<CharSequence>()
+        val actions = mutableListOf<() -> Unit>()
+        savedRoutes.forEach { route ->
+            options += "Laden: ${route.name}" as CharSequence
+            actions += { loadSavedRoute(route) }
+            options += "Löschen: ${route.name}" as CharSequence
+            actions += { deleteSavedRoute(route.id) }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Gespeicherte Routen")
+            .setItems(options.toTypedArray()) { _, which -> actions[which].invoke() }
+            .setNegativeButton("Schließen", null)
+            .show()
+    }
+
+    private fun loadSavedRoute(route: SavedRoute) {
+        val profile = route.vehicleProfileId?.let { id -> vehicleProfiles.firstOrNull { it.id == id } }
+        suppressSuggestionSearch = true
+        destinationInput.setText(route.destinationName)
+        applyDestinationLocation(route.destination)
+        socPercent = route.socPercent.coerceIn(0.0, 100.0)
+        correctionFactor = route.correctionFactor.coerceIn(0.5, 1.5)
+        includeDestinationStop = route.includeDestinationStop
+        batterySeekBar.progress = socPercent.toInt()
+        destinationStopCheckBox.isChecked = includeDestinationStop
+        if (profile != null) {
+            activeVehicleProfileId = profile.id
+            vehicleConfig = profile.toConfig(correctionFactor)
+            vehicleProfileStore.saveActiveId(profile.id)
+        } else {
+            vehicleConfig = vehicleConfig.copy(manualCorrectionFactor = correctionFactor)
+        }
+        rangeCalculator = RangeCalculator(vehicleConfig)
+        chargingPlanner = ChargingPlanner(vehicleConfig)
+        updateEvStatus()
+        statusText.text = "Route geladen: ${route.name}. GPS für den Start wird verwendet."
+    }
+
+    private fun deleteSavedRoute(id: String) {
+        savedRoutes = savedRoutes.filterNot { it.id == id }
+        savedRouteStore.save(savedRoutes)
+        statusText.text = "Route gelöscht"
     }
 
     private fun updateDistanceAndRange() {
