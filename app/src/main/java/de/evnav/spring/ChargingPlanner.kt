@@ -18,6 +18,33 @@ import kotlin.math.hypot
 private val BUDGET_OPERATOR_REGEX = Regex("\\b(lidl|jet)\\b", RegexOption.IGNORE_CASE)
 private val JET_REGEX = Regex("\\bjet\\b", RegexOption.IGNORE_CASE)
 
+enum class PaymentProvider {
+    ARAL_PULSE,
+    TOTAL_ENERGIES,
+    EON_DRIVE,
+    SHELL_RECHARGE,
+    ELECTRA,
+    ENBW,
+    IONITY,
+    ALLEGO,
+    OTHER
+}
+
+private fun detectPaymentProvider(vararg values: String?): PaymentProvider {
+    val text = values.filterNotNull().joinToString(" ").lowercase()
+    return when {
+        text.contains("aral") -> PaymentProvider.ARAL_PULSE
+        text.contains("totalenergies") || text.contains("total energies") -> PaymentProvider.TOTAL_ENERGIES
+        text.contains("e.on") || text.contains("eon drive") || text.contains("edri") -> PaymentProvider.EON_DRIVE
+        text.contains("shell") -> PaymentProvider.SHELL_RECHARGE
+        text.contains("electra") -> PaymentProvider.ELECTRA
+        text.contains("enbw") -> PaymentProvider.ENBW
+        text.contains("ionity") -> PaymentProvider.IONITY
+        text.contains("allego") -> PaymentProvider.ALLEGO
+        else -> PaymentProvider.OTHER
+    }
+}
+
 data class PlannedChargingStop(
     val id: String,
     val name: String,
@@ -36,6 +63,7 @@ data class PlannedChargingStop(
     val hasType2: Boolean = false,
     val isLidl: Boolean = false,
     val isJet: Boolean = false,
+    val paymentProvider: PaymentProvider = PaymentProvider.OTHER,
     val pricePriority: Boolean = false,
     val paymentEC: Boolean = false,
     val paymentCreditCard: Boolean = false,
@@ -44,6 +72,25 @@ data class PlannedChargingStop(
 ) {
     val hasCardTerminal: Boolean
         get() = paymentEC || paymentCreditCard || paymentContactless
+
+    val isGuaranteedCardPaymentProvider: Boolean
+        get() = when (paymentProvider) {
+            PaymentProvider.ARAL_PULSE,
+            PaymentProvider.TOTAL_ENERGIES,
+            PaymentProvider.ELECTRA -> true
+            PaymentProvider.EON_DRIVE -> isCCS && dcPowerKW != null && dcPowerKW >= 50.0
+            else -> false
+        }
+
+    val isCardPaymentProviderWithHint: Boolean
+        get() = when (paymentProvider) {
+            PaymentProvider.EON_DRIVE,
+            PaymentProvider.SHELL_RECHARGE,
+            PaymentProvider.ENBW,
+            PaymentProvider.IONITY,
+            PaymentProvider.ALLEGO -> true
+            else -> false
+        }
 }
 
 data class ChargingPlan(
@@ -83,7 +130,7 @@ class ChargingPlanner {
         val best = candidates.minByOrNull { planQuality(it) }
         if (best != null) return best
         if (initialPlan != null) return initialPlan
-        throw ChargingPlanningException("Keine geeignete Ladestoppplanung mit Kartenterminal gefunden (Ausnahmen: Lidl, Jet).")
+        throw ChargingPlanningException("Keine geeignete Ladestoppplanung mit Kartenterminal oder zugelassenen Anbietern gefunden.")
     }
 
     private suspend fun findChargingPlanInternal(
@@ -459,6 +506,7 @@ class ChargingPlanner {
                 val brand = extras?.optString("brand").orEmpty()
                 val isLidl = listOf(operator, brand, name, displayName).any { it.contains("lidl", ignoreCase = true) }
                 val isJet = listOf(operator, brand, name, displayName).any { JET_REGEX.containsMatchIn(it) }
+                val paymentProvider = detectPaymentProvider(operator, brand, name, displayName)
                 val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
                     listOf(operator, brand, name, displayName).joinToString(" ")
                 )
@@ -482,6 +530,7 @@ class ChargingPlanner {
                     hasType2 = hasType2,
                     isLidl = isLidl,
                     isJet = isJet,
+                    paymentProvider = paymentProvider,
                     pricePriority = pricePriority,
                     paymentEC = paymentEC,
                     paymentCreditCard = paymentCreditCard,
@@ -514,6 +563,7 @@ class ChargingPlanner {
         val brand = tags.optString("brand")
         val isLidl = listOf(operator, brand, name).any { it.contains("lidl", ignoreCase = true) }
         val isJet = listOf(operator, brand, name).any { JET_REGEX.containsMatchIn(it) }
+        val paymentProvider = detectPaymentProvider(operator, brand, name)
         val pricePriority = BUDGET_OPERATOR_REGEX.containsMatchIn(
             listOf(operator, brand, name).joinToString(" ")
         )
@@ -537,6 +587,7 @@ class ChargingPlanner {
             hasType2 = hasType2,
             isLidl = isLidl,
             isJet = isJet,
+            paymentProvider = paymentProvider,
             pricePriority = pricePriority,
             paymentEC = paymentEC,
             paymentCreditCard = paymentCreditCard,
@@ -616,7 +667,10 @@ class ChargingPlanner {
     }
 
     private fun selectPool(candidates: List<PlannedChargingStop>): List<PlannedChargingStop> {
-        val paymentCompatible = candidates.filter { it.hasCardTerminal || it.isLidl || it.isJet }
+        val paymentCompatible = candidates.filter {
+            it.hasCardTerminal || it.isLidl || it.isJet ||
+                it.isGuaranteedCardPaymentProvider || it.isCardPaymentProviderWithHint
+        }
         if (paymentCompatible.isEmpty()) return emptyList()
         val fast = paymentCompatible.filter { isFastDC(it) }
         if (fast.isNotEmpty()) return fast

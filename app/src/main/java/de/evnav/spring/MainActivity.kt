@@ -531,7 +531,14 @@ class MainActivity : Activity() {
         if (stop.paymentCreditCard) parts += "Kreditkarte"
         if (stop.paymentContactless) parts += "kontaktlos"
         if (stop.isJet && parts.isEmpty()) return "Jet: Kartenterminal vorausgesetzt"
-        return if (parts.isEmpty()) "Zahlung: unbekannt" else "Zahlung: ${parts.joinToString(", ")}"
+        if (parts.isEmpty()) {
+            return when {
+                stop.isGuaranteedCardPaymentProvider -> "Kartenterminal laut Anbieterinfo"
+                stop.isCardPaymentProviderWithHint -> "Kartenterminal vor Ort prüfen (Anbieterinfo)"
+                else -> "Zahlung: unbekannt"
+            }
+        }
+        return "Zahlung: ${parts.joinToString(", ")}"
     }
 
     private fun hasLocationPermission(): Boolean {
