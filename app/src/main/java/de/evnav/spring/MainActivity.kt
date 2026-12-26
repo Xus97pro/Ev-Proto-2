@@ -24,6 +24,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RatingBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -56,6 +57,7 @@ class MainActivity : Activity() {
     private var rangeCalculator = RangeCalculator(vehicleConfig)
     private var chargingPlanner = ChargingPlanner()
     private val favoriteStationStore by lazy { FavoriteStationStore(this) }
+    private val stationNoteStore by lazy { StationNoteStore(this) }
     private val vehicleProfileStore by lazy { VehicleProfileStore(this) }
     private val savedRouteStore by lazy { SavedRouteStore(this) }
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
@@ -887,6 +889,9 @@ class MainActivity : Activity() {
             }
             stationButton.isAllCaps = false
             routeBrandListContainer.addView(stationButton)
+            routeBrandListContainer.addView(button("Notiz / Bewertung zu Eintrag ${index + 1}") {
+                showStationNoteEditor(station)
+            })
         }
     }
 
@@ -906,6 +911,13 @@ class MainActivity : Activity() {
             append("Zahlung:\n${station.paymentDetails()}\n")
             if (station.routePositionKm > 0.0) {
                 append("Route-km: ${station.routePositionKm.toInt()} | Umweg: ${station.detourFromRouteKm.toInt()} km\n")
+            }
+            stationNoteStore.load(station.id)?.let { note ->
+                append("\nLokale Notiz / Bewertung:\n")
+                if (note.text.isNotBlank()) append("${note.text}\n")
+                if (note.rating > 0.0f) {
+                    append("Bewertung: ${String.format(Locale.GERMAN, "%.1f", note.rating)} / 5")
+                }
             }
             append(station.dataQualityNote())
         }
@@ -1061,6 +1073,47 @@ class MainActivity : Activity() {
         statusText.text = "${displayedRouteBrandStations.size} von ${result.stations.size} Stationen angezeigt"
     }
 
+    private fun showStationNoteEditor(station: PlannedChargingStop) {
+        val existing = stationNoteStore.load(station.id)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 16)
+        }
+        val noteInput = EditText(this).apply {
+            hint = "Eigene Notiz zur Station"
+            setText(existing?.text.orEmpty())
+            minLines = 3
+        }
+        container.addView(noteInput)
+        container.addView(textView("Eigene Bewertung (nur lokal, nicht geteilt)", 16f))
+        val ratingBar = RatingBar(this).apply {
+            numStars = 5
+            stepSize = 0.5f
+            rating = existing?.rating ?: 0.0f
+        }
+        container.addView(ratingBar)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(station.name)
+            .setView(container)
+            .setPositiveButton("Speichern", null)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                stationNoteStore.save(
+                    StationNote(
+                        stationId = station.id,
+                        text = noteInput.text.toString().trim(),
+                        rating = ratingBar.rating
+                    )
+                )
+                dialog.dismiss()
+                statusText.text = "Lokale Notiz und Bewertung gespeichert"
+            }
+        }
+        dialog.show()
+    }
+
     private fun showRouteBrandAlternativeDialog(station: PlannedChargingStop) {
         if (plannedStops.isEmpty()) {
             statusText.text = "Bitte zuerst Ladestopps planen"
@@ -1134,6 +1187,9 @@ class MainActivity : Activity() {
         plannedStops.forEachIndexed { index, stop ->
             alternativesContainer.addView(button("Details zu Stopp ${index + 1}") {
                 showStationDetails(stop, allowAlternative = false)
+            })
+            alternativesContainer.addView(button("Notiz / Bewertung zu Stopp ${index + 1}") {
+                showStationNoteEditor(stop)
             })
             if (stop.alternative != null) {
                 alternativesContainer.addView(button("Alternative zu Stopp ${index + 1} wechseln") {
