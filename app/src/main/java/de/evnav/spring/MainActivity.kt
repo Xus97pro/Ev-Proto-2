@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
@@ -13,7 +14,11 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -479,7 +484,12 @@ class MainActivity : Activity() {
 
     private fun renderPlannedStops() {
         val stopLines = buildStopLines(plannedStops, plannedRouteDistanceKm)
-        stopText.text = "Geplante Ladestopps (✓ = ausgewählt):\n$stopLines\nRoutedistanz (geschätzt): ${plannedRouteDistanceKm.toInt()} km"
+        val styledText = SpannableString(
+            "Geplante Ladestopps (✓ = ausgewählt):\n$stopLines\nRoutedistanz (geschätzt): ${plannedRouteDistanceKm.toInt()} km"
+        )
+        styleBrandBadge(styledText, "[JET]", Color.rgb(0, 91, 171), Color.WHITE)
+        styleBrandBadge(styledText, "[LIDL]", Color.rgb(255, 221, 0), Color.rgb(0, 70, 140))
+        stopText.text = styledText
         renderAlternativeButtons()
     }
 
@@ -493,6 +503,7 @@ class MainActivity : Activity() {
             val capacityText = stop.capacity?.let { " | ${it} Ladepunkte" } ?: ""
             val priceText = if (stop.pricePriority) " | Preisvorteil" else ""
             val paymentText = paymentInfo(stop)
+            val brandText = brandBadges(stop)
             val nextStop = stops.getOrNull(index + 1)
             val nextDistanceKm = if (nextStop != null) {
                 nextStop.routePositionKm - stop.routePositionKm
@@ -501,17 +512,50 @@ class MainActivity : Activity() {
             }
             val requiredSoc = requiredSocForDistance(nextDistanceKm)
             val alternativeText = stop.alternative?.let { alternative ->
-                "\n○ Alternative (nicht ausgewählt): ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
+                "\n○ Alternative (nicht ausgewählt): ${alternative.name}${brandBadges(alternative)} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
             } ?: "\n○ Alternative: keine gefunden"
             val stopLabel = if (stop.isDestinationStop) {
                 "${index + 1}. Zusatzstopp am Ziel"
             } else {
                 "${index + 1}."
             }
-            "$stopLabel ✓ Ausgewählt: ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
+            "$stopLabel ✓ Ausgewählt: ${stop.name}$brandText ($techText$capacityText$priceText | $paymentText)\n" +
                 "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
                 "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
         }.joinToString("\n")
+    }
+
+    private fun brandBadges(stop: PlannedChargingStop): String = buildString {
+        if (stop.isJet) append(" [JET]")
+        if (stop.isLidl) append(" [LIDL]")
+    }
+
+    private fun styleBrandBadge(
+        text: SpannableString,
+        badge: String,
+        backgroundColor: Int,
+        foregroundColor: Int
+    ) {
+        val value = text.toString()
+        var searchFrom = 0
+        while (searchFrom < value.length) {
+            val start = value.indexOf(badge, searchFrom)
+            if (start < 0) return
+            val end = start + badge.length
+            text.setSpan(
+                BackgroundColorSpan(backgroundColor),
+                start,
+                end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            text.setSpan(
+                ForegroundColorSpan(foregroundColor),
+                start,
+                end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            searchFrom = end
+        }
     }
 
     private fun renderAlternativeButtons() {
