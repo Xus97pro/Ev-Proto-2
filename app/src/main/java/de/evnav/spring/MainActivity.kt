@@ -530,6 +530,7 @@ class MainActivity : Activity() {
         if (stop.paymentEC) parts += "EC"
         if (stop.paymentCreditCard) parts += "Kreditkarte"
         if (stop.paymentContactless) parts += "kontaktlos"
+        if (stop.isJet && parts.isEmpty()) return "Jet: Kartenterminal vorausgesetzt"
         return if (parts.isEmpty()) "Zahlung: unbekannt" else "Zahlung: ${parts.joinToString(", ")}"
     }
 
