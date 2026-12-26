@@ -64,7 +64,8 @@ class MainActivity : Activity() {
     private lateinit var correctionText: TextView
     private lateinit var statusText: TextView
     private lateinit var stopText: TextView
-    private lateinit var routeBrandListText: TextView
+    private lateinit var routeBrandListContainer: LinearLayout
+    private lateinit var routeMapView: RouteMapView
     private lateinit var alternativesContainer: LinearLayout
     private lateinit var suggestionsContainer: LinearLayout
     private lateinit var openStopRouteButton: Button
@@ -73,6 +74,7 @@ class MainActivity : Activity() {
     private var suppressSuggestionSearch = false
 
     private var plannedStops: List<PlannedChargingStop> = emptyList()
+    private var routeBrandStationResult: RouteBrandStationResult? = null
     private var plannedRouteDistanceKm: Double = 0.0
     private var currentLocation: Location? = null
     private var destinationLocation: GeoPoint? = null
@@ -199,8 +201,12 @@ class MainActivity : Activity() {
         content.addView(button("Jet-/Lidl-Lader entlang Route auflisten") {
             listRouteBrandStations()
         })
-        routeBrandListText = textView("", 16f)
-        content.addView(routeBrandListText)
+        routeBrandListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(routeBrandListContainer)
+        routeMapView = RouteMapView(this)
+        content.addView(routeMapView)
 
         setContentView(ScrollView(this).apply {
             addView(content)
@@ -283,7 +289,9 @@ class MainActivity : Activity() {
         openStopRouteButton.isEnabled = false
         suggestionsContainer.removeAllViews()
         stopText.text = "Noch keine Ladestopps geplant"
-        routeBrandListText.text = ""
+        routeBrandStationResult = null
+        routeBrandListContainer.removeAllViews()
+        routeMapView.clear()
         updateDistanceAndRange()
         statusText.text = if (remainingDistanceKm == null) {
             "Ziel gesetzt. GPS wird für die Distanz gesucht …"
@@ -454,6 +462,7 @@ class MainActivity : Activity() {
                     statusText.text = "Stressfreie Planung nicht möglich"
                 } else if (plan.isFallback) {
                     plannedStops = plan.stops
+                    plannedRouteDistanceKm = plan.routeDistanceKm
                     openStopRouteButton.isEnabled = true
                     val stop = plan.stops.first()
                     val nextDistanceKm = plan.routeDistanceKm - stop.routePositionKm
@@ -497,29 +506,38 @@ class MainActivity : Activity() {
             return
         }
         statusText.text = "Jet-/Lidl-Lader entlang der Route werden gesucht …"
-        routeBrandListText.text = "Suche läuft …"
+        routeBrandStationResult = null
+        showRouteBrandListMessage("Suche läuft …")
+        routeMapView.clear()
         uiScope.launch {
             try {
-                val stations = chargingPlanner.findBrandStationsAlongRoute(
+                val result = chargingPlanner.findBrandStationsAlongRoute(
                     GeoPoint(location.latitude, location.longitude),
                     destination
                 )
-                routeBrandListText.text = buildRouteBrandStationList(stations)
-                statusText.text = if (stations.isEmpty()) {
+                routeBrandStationResult = result
+                renderRouteBrandStationList(result)
+                routeMapView.updateRoute(result.routeCoordinates, result.stations)
+                statusText.text = if (result.stations.isEmpty()) {
                     "Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden"
                 } else {
-                    "${stations.size} Jet-/Lidl-Lader entlang der Route gefunden – nur Information, keine Navigation"
+                    "${result.stations.size} Jet-/Lidl-Lader gefunden – Tippen zum Zuweisen als Alternative"
                 }
             } catch (e: ChargingPlanningException) {
-                routeBrandListText.text = e.message ?: "Routenliste nicht möglich"
+                showRouteBrandListMessage(e.message ?: "Routenliste nicht möglich")
                 statusText.text = "Routenliste nicht möglich"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                routeBrandListText.text = e.message ?: "Bitte Netzwerk, GPS und Ziel prüfen"
+                showRouteBrandListMessage(e.message ?: "Bitte Netzwerk, GPS und Ziel prüfen")
                 statusText.text = "Routenliste nicht möglich"
             }
         }
+    }
+
+    private fun showRouteBrandListMessage(message: String) {
+        routeBrandListContainer.removeAllViews()
+        routeBrandListContainer.addView(textView(message, 16f))
     }
 
     private fun renderPlannedStops() {
@@ -565,26 +583,75 @@ class MainActivity : Activity() {
         }.joinToString("\n")
     }
 
-    private fun buildRouteBrandStationList(stations: List<PlannedChargingStop>): SpannableString {
-        if (stations.isEmpty()) {
-            return SpannableString("Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden.")
+    private fun renderRouteBrandStationList(result: RouteBrandStationResult) {
+        routeBrandListContainer.removeAllViews()
+        if (result.stations.isEmpty()) {
+            routeBrandListContainer.addView(
+                textView("Keine Jet-/Lidl-Lader in der Suchumgebung der Route gefunden.", 16f)
+            )
+            return
         }
-        val lines = stations.mapIndexed { index, station ->
+        routeBrandListContainer.addView(
+            textView(
+                "Jet-/Lidl-Lader entlang der Route (max. 100; Tippen für Alternativenauswahl, keine Navigation):",
+                16f
+            )
+        )
+        result.stations.forEachIndexed { index, station ->
             val techText = when {
                 station.isCCS -> station.dcPowerKW?.let { "CCS/DC ${it.toInt()} kW" } ?: "CCS/DC, Leistung vor Ort prüfen"
                 station.hasType2 -> "AC/public"
                 else -> "Stecker unbekannt, bitte prüfen"
             }
-            "${index + 1}. ${station.name}${brandBadges(station)} | $techText\n" +
-                "Route-km: ${station.routePositionKm.toInt()} | Umweg: ${station.detourFromRouteKm.toInt()} km | ${paymentInfo(station)}"
+            val stationText = SpannableString(
+                "${index + 1}. ${station.name}${brandBadges(station)} | $techText\n" +
+                    "Route-km: ${station.routePositionKm.toInt()} | Umweg: ${station.detourFromRouteKm.toInt()} km | ${paymentInfo(station)}\n" +
+                    "Als Alternative für geplanten Stopp wählen"
+            )
+            styleBrandBadge(stationText, "[JET]", Color.rgb(0, 91, 171), Color.WHITE)
+            styleBrandBadge(stationText, "[LIDL]", Color.rgb(255, 221, 0), Color.rgb(0, 70, 140))
+            val stationButton = button(stationText) {
+                showRouteBrandAlternativeDialog(index)
+            }
+            stationButton.isAllCaps = false
+            routeBrandListContainer.addView(stationButton)
         }
-        val styledText = SpannableString(
-            "Jet-/Lidl-Lader entlang der Route (max. 100, nur Information, keine Navigation):\n\n" +
-                lines.joinToString("\n\n")
+    }
+
+    private fun showRouteBrandAlternativeDialog(stationIndex: Int) {
+        val station = routeBrandStationResult?.stations?.getOrNull(stationIndex) ?: return
+        if (plannedStops.isEmpty()) {
+            statusText.text = "Bitte zuerst Ladestopps planen"
+            return
+        }
+        val applicableIndices = chargingPlanner.suitableAlternativeStopIndices(
+            station,
+            plannedStops,
+            plannedRouteDistanceKm,
+            socPercent,
+            correctionFactor
         )
-        styleBrandBadge(styledText, "[JET]", Color.rgb(0, 91, 171), Color.WHITE)
-        styleBrandBadge(styledText, "[LIDL]", Color.rgb(255, 221, 0), Color.rgb(0, 70, 140))
-        return styledText
+        if (applicableIndices.isEmpty()) {
+            statusText.text = "Diese Station ist für keinen geplanten Stopp geeignet"
+            return
+        }
+        val options = applicableIndices.map { index ->
+            val stop = plannedStops[index]
+            "${index + 1}. ${stop.name} (Route-km ${stop.routePositionKm.toInt()})" as CharSequence
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Alternative für welchen Stopp?")
+            .setItems(options) { _, which ->
+                selectRouteBrandAlternative(station, applicableIndices[which])
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun selectRouteBrandAlternative(station: PlannedChargingStop, stopIndex: Int) {
+        if (replacePlannedStop(stopIndex, station)) {
+            statusText.text = "Alternative übernommen: ${station.name} (Stopp ${stopIndex + 1})"
+        }
     }
 
     private fun brandBadges(stop: PlannedChargingStop): String = buildString {
@@ -632,18 +699,24 @@ class MainActivity : Activity() {
     }
 
     private fun selectAlternative(index: Int) {
-        val current = plannedStops.getOrNull(index) ?: return
-        val alternative = current.alternative ?: return
+        val alternative = plannedStops.getOrNull(index)?.alternative ?: return
+        if (replacePlannedStop(index, alternative)) {
+            statusText.text = "Ausgewählt: ${alternative.name} (Stopp ${index + 1})"
+        }
+    }
+
+    private fun replacePlannedStop(index: Int, replacement: PlannedChargingStop): Boolean {
+        val current = plannedStops.getOrNull(index) ?: return false
         val previousSelected = current.copy(alternative = null)
         plannedStops = plannedStops.toMutableList().also {
-            it[index] = alternative.copy(
+            it[index] = replacement.copy(
                 alternative = previousSelected,
                 isDestinationStop = current.isDestinationStop
             )
         }
         recalculatePlannedStopMetrics()
         renderPlannedStops()
-        statusText.text = "Ausgewählt: ${alternative.name} (Stopp ${index + 1})"
+        return true
     }
 
     private fun recalculatePlannedStopMetrics() {
@@ -814,7 +887,7 @@ class MainActivity : Activity() {
         setPadding(0, 12, 0, 12)
     }
 
-    private fun button(text: String, onClick: () -> Unit): Button = Button(this).apply {
+    private fun button(text: CharSequence, onClick: () -> Unit): Button = Button(this).apply {
         this.text = text
         setOnClickListener { onClick() }
     }

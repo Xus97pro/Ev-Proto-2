@@ -100,6 +100,12 @@ data class ChargingPlan(
     val isFallback: Boolean = false
 )
 
+data class RouteBrandStationResult(
+    val stations: List<PlannedChargingStop>,
+    val routeCoordinates: List<GeoPoint>,
+    val routeDistanceKm: Double
+)
+
 class ChargingPlanningException(message: String) : Exception(message)
 
 private data class RouteGeometry(
@@ -132,7 +138,7 @@ class ChargingPlanner {
     suspend fun findBrandStationsAlongRoute(
         start: GeoPoint,
         destination: GeoPoint
-    ): List<PlannedChargingStop> = withContext(Dispatchers.IO) {
+    ): RouteBrandStationResult = withContext(Dispatchers.IO) {
         val route = fetchRouteCached(start, destination)
             ?: throw ChargingPlanningException("Route konnte nicht berechnet werden. Bitte später erneut versuchen.")
         if (route.distanceKm <= 0.0 || route.coordinates.size < 2) {
@@ -163,7 +169,7 @@ class ChargingPlanner {
         if (failedSearches == distinctSearchDistances.size) {
             throw ChargingPlanningException("Ladestationssuche derzeit nicht erreichbar. Bitte später erneut versuchen.")
         }
-        stationsById.values
+        val brandStations = stationsById.values
             .filter { it.isJet || it.isLidl }
             .map { station ->
                 val projection = projectOnRoute(station.location, route.coordinates)
@@ -178,6 +184,49 @@ class ChargingPlanner {
             }
             .sortedBy { it.routePositionKm }
             .take(ROUTE_LIST_MAX_RESULTS)
+        RouteBrandStationResult(
+            stations = brandStations,
+            routeCoordinates = route.coordinates,
+            routeDistanceKm = route.distanceKm
+        )
+    }
+
+    fun suitableAlternativeStopIndices(
+        station: PlannedChargingStop,
+        plannedStops: List<PlannedChargingStop>,
+        routeDistanceKm: Double,
+        socPercent: Double,
+        correctionFactor: Double
+    ): List<Int> {
+        val currentRangeKm = rangeCalculator.calculateUsableRangeKm(socPercent, correctionFactor)
+        val fullChargeRangeKm = rangeCalculator.calculateUsableRangeKm(100.0, correctionFactor)
+        val paymentCompatible = station.hasCardTerminal || station.isLidl || station.isJet ||
+            station.isGuaranteedCardPaymentProvider || station.isCardPaymentProviderWithHint
+        if (!paymentCompatible || selectPool(listOf(station)).isEmpty()) return emptyList()
+        return plannedStops.indices.filter { index ->
+            val previousStop = plannedStops.getOrNull(index - 1)
+            val nextStop = plannedStops.getOrNull(index + 1)
+            val currentStop = plannedStops[index]
+            val legStartKm = previousStop?.routePositionKm ?: 0.0
+            val rangeAtLegStartKm = previousStop?.rangeAtLegStartKm?.takeIf { it > 0.0 } ?: currentRangeKm
+            val nextRoutePositionKm = nextStop?.routePositionKm ?: routeDistanceKm
+            val requiredDistanceAfterStopKm = if (nextStop == null) {
+                routeDistanceKm + ARRIVAL_RESERVE_KM
+            } else {
+                nextRoutePositionKm
+            }
+            val minimumDistanceToNextStop = if (nextStop == null && currentStop.isDestinationStop) {
+                0.0
+            } else {
+                MIN_STOP_DISTANCE_KM
+            }
+            station.id !in plannedStops.map { it.id } &&
+                station.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM &&
+                station.routePositionKm <= nextRoutePositionKm - minimumDistanceToNextStop &&
+                station.routePositionKm - legStartKm <= rangeAtLegStartKm - LEG_RESERVE_KM &&
+                requiredDistanceAfterStopKm - station.routePositionKm <= fullChargeRangeKm - LEG_RESERVE_KM &&
+                station.detourFromRouteKm <= FALLBACK_MAX_DETOUR_KM
+        }
     }
 
     private suspend fun findChargingPlanBase(
