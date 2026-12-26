@@ -68,7 +68,8 @@ data class PlannedChargingStop(
     val paymentEC: Boolean = false,
     val paymentCreditCard: Boolean = false,
     val paymentContactless: Boolean = false,
-    val alternative: PlannedChargingStop? = null
+    val alternative: PlannedChargingStop? = null,
+    val isDestinationStop: Boolean = false
 ) {
     val hasCardTerminal: Boolean
         get() = paymentEC || paymentCreditCard || paymentContactless
@@ -114,6 +115,21 @@ class ChargingPlanner {
     private var routeCache: RouteGeometry? = null
 
     suspend fun findChargingPlan(
+        start: GeoPoint,
+        destination: GeoPoint,
+        socPercent: Double,
+        correctionFactor: Double,
+        includeDestinationStop: Boolean = false
+    ): ChargingPlan? {
+        val plan = findChargingPlanBase(start, destination, socPercent, correctionFactor)
+        return if (includeDestinationStop) {
+            addDestinationProximateStop(plan, start, destination, socPercent, correctionFactor)
+        } else {
+            plan
+        }
+    }
+
+    private suspend fun findChargingPlanBase(
         start: GeoPoint,
         destination: GeoPoint,
         socPercent: Double,
@@ -210,6 +226,61 @@ class ChargingPlanner {
             return@withContext findFallbackPlan(start, destination, routeDistanceKm, routeCoordinates)
         }
         ChargingPlan(selected, routeDistanceKm)
+    }
+
+    private suspend fun addDestinationProximateStop(
+        plan: ChargingPlan,
+        start: GeoPoint,
+        destination: GeoPoint,
+        socPercent: Double,
+        correctionFactor: Double
+    ): ChargingPlan = withContext(Dispatchers.IO) {
+        if (plan.isFallback) return@withContext plan
+        val route = fetchRouteCached(start, destination) ?: return@withContext plan
+        val lastStop = plan.stops.lastOrNull()
+        if (lastStop != null && distanceKm(lastStop.location, destination) <= DESTINATION_STOP_RADIUS_KM) {
+            return@withContext plan
+        }
+        val routeDistanceKm = plan.routeDistanceKm
+        val legStartKm = lastStop?.routePositionKm ?: 0.0
+        val fullChargeRangeKm = rangeCalculator.calculateUsableRangeKm(100.0, correctionFactor)
+        val rangeAtLegStartKm = if (lastStop == null) {
+            rangeCalculator.calculateUsableRangeKm(socPercent, correctionFactor)
+        } else {
+            fullChargeRangeKm
+        }
+        val usedIds = plan.stops.mapTo(mutableSetOf()) { it.id }
+        val stations = searchChargingStationsAround(destination, DESTINATION_STOP_RADIUS_KM)
+        val candidates = stations.map { station ->
+            val projection = projectOnRoute(station.location, route.coordinates)
+            station.copy(
+                routePositionKm = projection.first,
+                detourFromRouteKm = projection.second
+            )
+        }.filter { candidate ->
+            candidate.id !in usedIds &&
+                distanceKm(candidate.location, destination) <= DESTINATION_STOP_RADIUS_KM &&
+                candidate.detourFromRouteKm <= MAX_DETOUR_KM &&
+                candidate.routePositionKm > legStartKm + MIN_STOP_DISTANCE_KM &&
+                candidate.routePositionKm - legStartKm <= rangeAtLegStartKm - LEG_RESERVE_KM &&
+                candidate.routePositionKm <= routeDistanceKm &&
+                routeDistanceKm - candidate.routePositionKm <= fullChargeRangeKm - LEG_RESERVE_KM
+        }
+        val sorted = selectPool(candidates).sortedWith(
+            compareBy<PlannedChargingStop> { distanceKm(it.location, destination) }
+                .thenBy { candidateScore(it, routeDistanceKm) }
+        )
+        val recommended = sorted.firstOrNull() ?: return@withContext plan
+        val alternative = sorted.getOrNull(1)?.copy(isDestinationStop = true)
+        val legDistanceKm = recommended.routePositionKm - legStartKm
+        val destinationStop = recommended.copy(
+            legDistanceKm = legDistanceKm,
+            rangeAtLegStartKm = rangeAtLegStartKm,
+            rangeAfterLegKm = rangeAtLegStartKm - legDistanceKm,
+            alternative = alternative,
+            isDestinationStop = true
+        )
+        plan.copy(stops = plan.stops + destinationStop)
     }
 
     private suspend fun fetchRouteCached(start: GeoPoint, destination: GeoPoint): RouteGeometry? {
@@ -733,6 +804,7 @@ class ChargingPlanner {
         const val MAX_STOPS = 6
         const val SEARCH_RADIUS_KM = 30.0
         const val LARGE_SEARCH_RADIUS_KM = 60.0
+        const val DESTINATION_STOP_RADIUS_KM = 15.0
         const val REQUEST_DELAY_MS = 1100L
         const val DETOUR_WEIGHT = 20.0
     }

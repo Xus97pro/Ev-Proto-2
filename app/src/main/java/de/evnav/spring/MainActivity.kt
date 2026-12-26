@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -72,6 +73,7 @@ class MainActivity : Activity() {
     private var remainingDistanceKm: Double? = null
     private var socPercent = 85.0
     private var correctionFactor = 1.0
+    private var includeDestinationStop = false
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -165,6 +167,14 @@ class MainActivity : Activity() {
         statusText = textView("", 18f)
         content.addView(rangeText)
         content.addView(statusText)
+
+        content.addView(CheckBox(this).apply {
+            text = "Zusatz-Ladestopp möglichst nahe am Ziel"
+            isChecked = includeDestinationStop
+            setOnCheckedChangeListener { _, checked ->
+                includeDestinationStop = checked
+            }
+        })
 
         stopText = textView("Noch keine Ladestopps geplant", 18f)
         content.addView(stopText)
@@ -422,7 +432,8 @@ class MainActivity : Activity() {
                     GeoPoint(location.latitude, location.longitude),
                     destination,
                     socPercent,
-                    correctionFactor
+                    correctionFactor,
+                    includeDestinationStop = includeDestinationStop
                 )
                 if (plan == null) {
                     plannedStops = emptyList()
@@ -492,7 +503,12 @@ class MainActivity : Activity() {
             val alternativeText = stop.alternative?.let { alternative ->
                 "\nAlternative: ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
             } ?: "\nAlternative: keine gefunden"
-            "${index + 1}. ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
+            val stopLabel = if (stop.isDestinationStop) {
+                "${index + 1}. Zusatzstopp am Ziel"
+            } else {
+                "${index + 1}."
+            }
+            "$stopLabel ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
                 "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
                 "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
         }.joinToString("\n")
@@ -513,7 +529,10 @@ class MainActivity : Activity() {
         val current = plannedStops.getOrNull(index) ?: return
         val alternative = current.alternative ?: return
         plannedStops = plannedStops.toMutableList().also {
-            it[index] = alternative.copy(alternative = current)
+            it[index] = alternative.copy(
+                alternative = current,
+                isDestinationStop = current.isDestinationStop
+            )
         }
         recalculatePlannedStopMetrics()
         renderPlannedStops()
