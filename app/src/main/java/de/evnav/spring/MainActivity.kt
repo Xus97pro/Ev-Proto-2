@@ -227,7 +227,7 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, checked ->
                 includeDestinationStop = checked
             }
-        })
+        }
 
         stopText = textView("Noch keine Ladestopps geplant", 18f)
         content.addView(stopText)
