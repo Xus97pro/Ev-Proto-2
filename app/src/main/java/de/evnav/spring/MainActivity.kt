@@ -479,7 +479,7 @@ class MainActivity : Activity() {
 
     private fun renderPlannedStops() {
         val stopLines = buildStopLines(plannedStops, plannedRouteDistanceKm)
-        stopText.text = "Geplante Ladestopps:\n$stopLines\nRoutedistanz (geschätzt): ${plannedRouteDistanceKm.toInt()} km"
+        stopText.text = "Geplante Ladestopps (✓ = ausgewählt):\n$stopLines\nRoutedistanz (geschätzt): ${plannedRouteDistanceKm.toInt()} km"
         renderAlternativeButtons()
     }
 
@@ -501,14 +501,14 @@ class MainActivity : Activity() {
             }
             val requiredSoc = requiredSocForDistance(nextDistanceKm)
             val alternativeText = stop.alternative?.let { alternative ->
-                "\nAlternative: ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
-            } ?: "\nAlternative: keine gefunden"
+                "\n○ Alternative (nicht ausgewählt): ${alternative.name} | ${alternative.detourFromRouteKm.toInt()} km Umweg | ${paymentInfo(alternative)}"
+            } ?: "\n○ Alternative: keine gefunden"
             val stopLabel = if (stop.isDestinationStop) {
                 "${index + 1}. Zusatzstopp am Ziel"
             } else {
                 "${index + 1}."
             }
-            "$stopLabel ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
+            "$stopLabel ✓ Ausgewählt: ${stop.name} ($techText$capacityText$priceText | $paymentText)\n" +
                 "Etappe: ${stop.legDistanceKm.toInt()} km | Restreichweite: ${stop.rangeAfterLegKm.toInt()} km | Umweg: ${stop.detourFromRouteKm.toInt()} km\n" +
                 "Nächste Etappe: ${nextDistanceKm.toInt()} km | mind. SoC: ${requiredSoc.toInt()} % (inkl. Puffer)$alternativeText"
         }.joinToString("\n")
@@ -518,7 +518,7 @@ class MainActivity : Activity() {
         alternativesContainer.removeAllViews()
         plannedStops.forEachIndexed { index, stop ->
             if (stop.alternative != null) {
-                alternativesContainer.addView(button("Alternative zu Stopp ${index + 1} verwenden") {
+                alternativesContainer.addView(button("Alternative zu Stopp ${index + 1} wechseln") {
                     selectAlternative(index)
                 })
             }
@@ -528,15 +528,16 @@ class MainActivity : Activity() {
     private fun selectAlternative(index: Int) {
         val current = plannedStops.getOrNull(index) ?: return
         val alternative = current.alternative ?: return
+        val previousSelected = current.copy(alternative = null)
         plannedStops = plannedStops.toMutableList().also {
             it[index] = alternative.copy(
-                alternative = current,
+                alternative = previousSelected,
                 isDestinationStop = current.isDestinationStop
             )
         }
         recalculatePlannedStopMetrics()
         renderPlannedStops()
-        statusText.text = "Alternative zu Stopp ${index + 1} übernommen"
+        statusText.text = "Ausgewählt: ${alternative.name} (Stopp ${index + 1})"
     }
 
     private fun recalculatePlannedStopMetrics() {
